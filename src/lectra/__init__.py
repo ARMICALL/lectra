@@ -1,0 +1,1 @@
+"""Lectra Telegram lecture assistant."""

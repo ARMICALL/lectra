@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>Lectra Study Hub</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <div id="error-banner" class="banner error hidden" role="alert"></div>
+
+    <!-- Library View -->
+    <main id="view-library" class="view">
+      <header class="hero">
+        <div class="hero-top">
+          <div>
+            <p class="eyebrow">Lectra Study Hub</p>
+            <h1 id="greeting">سلام دانشجو</h1>
+          </div>
+          <span id="total-badge" class="pill-badge">0 جزوه</span>
+        </div>
+        <div class="quota-card">
+          <div class="quota-row">
+            <span id="quota-label">سهمیه هفتگی</span>
+            <strong id="quota-numbers">0 / 0</strong>
+          </div>
+          <div class="progress-track">
+            <div id="quota-bar" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <p id="quota-reset" class="muted small"></p>
+        </div>
+      </header>
+
+      <section class="search-box">
+        <input
+          id="search-input"
+          type="search"
+          placeholder="🔍 جستجو در متن و خلاصه جزوه‌ها…"
+          autocomplete="off"
+        />
+      </section>
+
+      <section id="lecture-list" class="lecture-list"></section>
+      <div id="pagination" class="pagination hidden"></div>
+    </main>
+
+    <!-- Lecture Study View -->
+    <main id="view-lecture" class="view hidden">
+      <header class="lecture-header">
+        <button id="btn-back-inline" class="back-btn" type="button">← بازگشت به کتابخانه</button>
+        <h2 id="lecture-title"></h2>
+        <p id="lecture-meta" class="muted small"></p>
+      </header>
+
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="summary" type="button">📖 خلاصه</button>
+        <button class="tab" data-tab="cheat_sheet" type="button">⚡ تقلب‌نامه</button>
+        <button class="tab" data-tab="quiz" type="button">📝 کوییز</button>
+        <button class="tab" data-tab="anki" type="button">🃏 فلش‌کارت</button>
+        <button class="tab" data-tab="chat" type="button">💬 سوال</button>
+      </nav>
+
+      <section id="tab-content" class="tab-content"></section>
+    </main>
+  </div>
+
+  <script src="/static/views.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

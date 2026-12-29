@@ -1,0 +1,262 @@
+"""In-place interactive Persian menu handlers and /menu, /history commands."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import math
+
+from aiogram import Router
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+
+from lectra.bot.menu_keyboards import (
+    GUIDE_MAX_STEP,
+    GUIDE_MIN_STEP,
+    HISTORY_PAGE_SIZE,
+    build_back_home_keyboard,
+    build_guide_keyboard,
+    build_history_keyboard,
+    build_job_detail_keyboard,
+    build_main_menu_keyboard,
+    build_new_menu_keyboard,
+    build_new_step2_keyboard,
+    build_quota_keyboard,
+    build_summary_back_keyboard,
+    parse_menu_callback,
+)
+from lectra.bot.messages_fa import (
+    MENU_ABOUT_TEXT,
+    MENU_GUIDE_STEPS,
+    MENU_HOME_TEXT,
+    MENU_NEW_GUIDANCE,
+    MENU_NEW_TEXT,
+    MENU_SEARCH_PROMPT,
+    render_history_text,
+    render_job_detail_text,
+    render_quota_text,
+)
+from lectra.bot.search_handlers import SearchPromptStore
+from lectra.config import Settings
+from lectra.db.repository import Repository
+from lectra.export.formatter import RLM, format_html_summary, utf16_len
+from lectra.security.rate_limit import format_quota_reset_fa
+
+logger = logging.getLogger(__name__)
+router = Router(name="menu")
+
+
+async def safe_answer(
+    callback: CallbackQuery,
+    text: str | None = None,
+    *,
+    show_alert: bool = False,
+) -> None:
+    """Always dismiss Telegram's loading spinner without failing on stale queries."""
+    with contextlib.suppress(TelegramBadRequest):
+        if text is None:
+            await callback.answer()
+        else:
+            await callback.answer(text, show_alert=show_alert)
+
+
+async def safe_edit_menu(
+    callback: CallbackQuery,
+    text: str,
+    reply_markup: InlineKeyboardMarkup,
+) -> None:
+    """Edits the originating menu message in place, ignoring 'message is not modified'."""
+    msg = callback.message
+    if not isinstance(msg, Message):
+        return
+    try:
+        await msg.edit_text(
+            text,
+            parse_mode="HTML",
+            reply_markup=reply_markup,
+            disable_web_page_preview=True,
+        )
+    except TelegramBadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            return
+        raise
+
+
+async def build_quota_view(repo: Repository, user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    stats = await repo.get_user_dashboard_stats(user_id)
+    if stats is None:
+        return MENU_HOME_TEXT, build_main_menu_keyboard()
+    return render_quota_text(stats, format_quota_reset_fa()), build_quota_keyboard()
+
+
+async def build_history_view(
+    repo: Repository, user_id: int, requested_page: int
+) -> tuple[str, InlineKeyboardMarkup]:
+    page = max(0, requested_page)
+    items, total = await repo.list_user_completed_jobs(
+        user_id,
+        limit=HISTORY_PAGE_SIZE,
+        offset=page * HISTORY_PAGE_SIZE,
+    )
+    total_pages = max(1, math.ceil(total / HISTORY_PAGE_SIZE)) if total > 0 else 1
+    if total > 0 and page >= total_pages:
+        page = total_pages - 1
+        items, total = await repo.list_user_completed_jobs(
+            user_id,
+            limit=HISTORY_PAGE_SIZE,
+            offset=page * HISTORY_PAGE_SIZE,
+        )
+    return (
+        render_history_text(items, page, total_pages, total),
+        build_history_keyboard(items, page, total_pages),
+    )
+
+
+@router.message(Command("menu"))
+async def cmd_menu(message: Message, settings: Settings | None = None) -> None:
+    webapp_url = settings.safe_webapp_url if settings is not None else ""
+    await message.answer(
+        MENU_HOME_TEXT,
+        parse_mode="HTML",
+        reply_markup=build_main_menu_keyboard(webapp_url=webapp_url),
+        disable_web_page_preview=True,
+    )
+
+
+@router.message(Command("history"))
+async def cmd_history(message: Message, repo: Repository) -> None:
+    if message.from_user is None:
+        return
+    text, kb = await build_history_view(repo, message.from_user.id, 0)
+    await message.answer(
+        text,
+        parse_mode="HTML",
+        reply_markup=kb,
+        disable_web_page_preview=True,
+    )
+
+
+@router.callback_query(lambda c: parse_menu_callback(c.data) is not None)
+async def handle_menu_callback(
+    callback: CallbackQuery,
+    repo: Repository,
+    search_prompts: SearchPromptStore | None = None,
+    settings: Settings | None = None,
+) -> None:
+    route = parse_menu_callback(callback.data)
+    if route is None or callback.from_user is None:
+        await safe_answer(callback)
+        return
+
+    user_id = int(callback.from_user.id)
+    webapp_url = settings.safe_webapp_url if settings is not None else ""
+
+    if route.action == "home":
+        await safe_edit_menu(
+            callback, MENU_HOME_TEXT, build_main_menu_keyboard(webapp_url=webapp_url)
+        )
+        await safe_answer(callback)
+        return
+
+    if route.action == "new":
+        await safe_edit_menu(callback, MENU_NEW_TEXT, build_new_menu_keyboard())
+        await safe_answer(callback)
+        return
+
+    if route.action == "new_kind":
+        guidance = MENU_NEW_GUIDANCE.get(route.kind or "", MENU_NEW_TEXT)
+        await safe_edit_menu(callback, guidance, build_new_step2_keyboard())
+        await safe_answer(callback)
+        return
+
+    if route.action == "quota":
+        text, kb = await build_quota_view(repo, user_id)
+        await safe_edit_menu(callback, text, kb)
+        await safe_answer(callback)
+        return
+
+    if route.action == "history":
+        text, kb = await build_history_view(repo, user_id, route.page or 0)
+        await safe_edit_menu(callback, text, kb)
+        await safe_answer(callback)
+        return
+
+    if route.action == "job":
+        job_id = route.job_id
+        page = max(0, route.page or 0)
+        if job_id is None:
+            await safe_answer(callback, "دسترسی مجاز نیست.", show_alert=True)
+            return
+        detail = await repo.get_user_job_detail(user_id, job_id)
+        if detail is None or int(detail["user_id"]) != user_id:
+            await safe_answer(callback, "دسترسی مجاز نیست.", show_alert=True)
+            return
+        kb = build_job_detail_keyboard(
+            job_id=job_id,
+            page=page,
+            detected_lang=str(detail.get("detected_lang") or "fa"),
+            has_llm=bool(detail.get("has_llm")),
+            webapp_url=webapp_url,
+        )
+        await safe_edit_menu(callback, render_job_detail_text(detail), kb)
+        await safe_answer(callback)
+        return
+
+    if route.action == "sum":
+        job_id = route.job_id
+        page = max(0, route.page or 0)
+        if job_id is None:
+            await safe_answer(callback, "دسترسی مجاز نیست.", show_alert=True)
+            return
+        detail = await repo.get_user_job_detail(user_id, job_id)
+        if detail is None or int(detail["user_id"]) != user_id:
+            await safe_answer(callback, "دسترسی مجاز نیست.", show_alert=True)
+            return
+        tid = detail.get("transcript_id")
+        if tid is None:
+            await safe_answer(callback, "خلاصه برای این جلسه موجود نیست.", show_alert=True)
+            return
+        art = await repo.get_artifact_for_transcript(int(tid), "key_points")
+        if art is None:
+            await safe_answer(callback, "خلاصه هوشمند برای این جلسه آماده نیست.", show_alert=True)
+            return
+        try:
+            kp_json = json.loads(art["content_json"]) if art.get("content_json") else {}
+        except json.JSONDecodeError:
+            kp_json = {}
+        lang = str(detail.get("detected_lang") or "fa")
+        dur = float(detail.get("duration_sec") or 0.0)
+        summary_html = format_html_summary(kp_json, detected_lang=lang, duration_sec=dur)
+        kb = build_summary_back_keyboard(job_id, page, lang, has_llm=True)
+        if utf16_len(summary_html) <= 4096:
+            await safe_edit_menu(callback, summary_html, kb)
+        else:
+            await safe_edit_menu(
+                callback,
+                f"{RLM}⚠️ خلاصه طولانی است؛ از دکمه‌های زیر فایل کامل را دریافت کنید.",
+                kb,
+            )
+        await safe_answer(callback)
+        return
+
+    if route.action == "guide":
+        step = max(GUIDE_MIN_STEP, min(GUIDE_MAX_STEP, route.step or GUIDE_MIN_STEP))
+        await safe_edit_menu(callback, MENU_GUIDE_STEPS[step], build_guide_keyboard(step))
+        await safe_answer(callback)
+        return
+
+    if route.action == "about":
+        await safe_edit_menu(callback, MENU_ABOUT_TEXT, build_back_home_keyboard())
+        await safe_answer(callback)
+        return
+
+    if route.action == "search":
+        if search_prompts is not None:
+            search_prompts.arm(user_id)
+        await safe_edit_menu(callback, MENU_SEARCH_PROMPT, build_back_home_keyboard())
+        await safe_answer(callback)
+        return
+
+    await safe_answer(callback)

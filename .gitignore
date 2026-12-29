@@ -1,0 +1,50 @@
+# Secrets & local config
+.env
+.env.*
+!.env.example
+cookies/
+*cookies*.txt
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Runtime data & models (never commit large weights or user media)
+data/
+models/
+tmp/
+*.db
+*.db-wal
+*.db-shm
+*.wav
+*.mp3
+*.m4a
+*.mp4
+*.webm
+*.ogg
+*.opus
+*.flac
+*.tzf
+*.tzf.gz
+*.onnx
+*.onnx.gz
+*.tpar
+*.tpar.gz
+*.bin
+*.bin.gz
+
+# Rust
+rust/tinyasr-cli/target/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
