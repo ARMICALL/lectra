@@ -110,6 +110,19 @@ def build_providers_from_settings(settings: Settings) -> list[LLMProvider]:
                     proxy_url=_proxy_for(base),
                 )
             )
+        elif name == "avalai" and settings.avalai_api_key.strip():
+            base = settings.avalai_base_url.strip().rstrip("/")
+            avalai_proxy = proxy if (settings.avalai_use_proxy and proxy) else ""
+            providers.append(
+                OpenAICompatibleProvider(
+                    name="avalai",
+                    base_url=base,
+                    api_key=settings.avalai_api_key.strip(),
+                    model_id=settings.avalai_model.strip(),
+                    timeout_sec=settings.llm_timeout_sec,
+                    proxy_url=avalai_proxy,
+                )
+            )
         elif name == "freemodel" and settings.freemodel_in_api_key.strip():
             base = settings.freemodel_base_url.strip().rstrip("/")
             providers.append(
@@ -141,7 +154,7 @@ def build_providers_from_settings(settings: Settings) -> list[LLMProvider]:
 
 _TIGHT_TPM_PROVIDERS = frozenset({"groq"})
 _MAX_CONCURRENCY_BY_PROVIDER = {"freemodel": 3}
-_COOLDOWN_STATUS_CODES = frozenset({402, 403})
+_COOLDOWN_STATUS_CODES = frozenset({401, 402, 403})
 
 
 def _trim_text_ratio(text: str, ratio: float = 0.6) -> str:

@@ -63,7 +63,7 @@ class Settings(BaseSettings):
     ytdlp_concurrent_fragments: int = Field(default=6, ge=1, le=16)
 
     # LLM Router
-    llm_provider_order: str = "gemini,freemodel,groq,openrouter,ollama"
+    llm_provider_order: str = "gemini,avalai,freemodel,groq,openrouter,ollama"
     llm_timeout_sec: float = 90.0
     llm_max_concurrency: int = Field(default=3, ge=1, le=8)
     llm_chunk_target_tokens: int = 16000
@@ -73,6 +73,10 @@ class Settings(BaseSettings):
     llm_groq_pacing_sec: float = 0.6
     gemini_api_key: str = ""
     gemini_model: str = "gemini-helium"
+    avalai_api_key: str = ""
+    avalai_base_url: str = "https://api.avalai.ir/v1"
+    avalai_model: str = "gpt-5.4-mini"
+    avalai_use_proxy: bool = False
     groq_api_key: str = ""
     groq_model: str = "llama-3.3-70b-versatile"
     openrouter_api_key: str = ""

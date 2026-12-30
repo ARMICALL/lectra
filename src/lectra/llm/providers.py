@@ -156,7 +156,7 @@ class GeminiProvider:
 
 
 class OpenAICompatibleProvider:
-    """Async client for Groq, OpenRouter, FreeModel, or local Ollama OpenAI-compatible chat endpoints."""
+    """Async client for Groq, OpenRouter, FreeModel, AvalAI, or local Ollama OpenAI-compatible chat endpoints."""
 
     def __init__(
         self,
@@ -243,11 +243,29 @@ class MockLLMProvider:
         sname = schema.__name__
         if sname == "KeyPointsOutput":
             data = {
-                "title_fa": "خلاصه جلسه آموزشی",
-                "executive_summary_fa": "مرور فشرده مفاهیم کلیدی مطرح‌شده در این جلسه.",
-                "sections": [
-                    {"timestamp": "00:00:00", "heading": "مقدمه و مفاهیم اصلی", "bullets": ["نکته کلیدی ۱", "نکته کلیدی ۲"]}
+                "title_fa": "تحلیل جلسه آموزشی",
+                "executive_summary_fa": "تحلیل منسجم مفاهیم پایه، منطق درونی و روابط علت‌ومعلولی مطرح‌شده در این جلسه.",
+                "learning_objectives": [
+                    "درک سازوکار اصلی و منطق طراحی مبحث",
+                    "تشخیص تمایزهای کلیدی و کاربرد عملی در مسائل امتحانی",
                 ],
+                "sections": [
+                    {
+                        "timestamp": "",
+                        "heading": "مقدمه و تحلیل مفاهیم اصلی",
+                        "body": "این بخش منطق پایه و دلیل استفاده از ساختار مطرح‌شده را به زبان علمی توضیح می‌دهد.",
+                        "bullets": [
+                            "منطق اصلی: کاهش پیچیدگی و بهبود ساختار داده",
+                            "نکته کلیدی: رعایت پیش‌نیازهای تحلیل در مثال‌های عملی",
+                        ],
+                        "example": "برای مثال، در یک آرایه مرتب می‌توان با مقایسه میانی نیمی از فضا را حذف کرد.",
+                        "code_or_formula": "T(n) = O(log n)",
+                    }
+                ],
+                "comparisons": [
+                    {"topic": "روش اول در برابر روش دوم", "items": ["روش اول سریع‌تر است.", "روش دوم ساده‌تر است."]}
+                ],
+                "key_takeaways": ["پیش‌شرط اصلی الگوریتم، مرتب بودن ورودی است."],
                 "technical_terms": [{"term": "Lecture", "fa": "جلسه درسی", "note": "نمونه آزمایشی"}],
             }
         elif sname == "ExamPointsOutput":
@@ -274,8 +292,11 @@ class MockLLMProvider:
             }
         elif sname == "ChunkDigestOutput":
             data = {
-                "summary_fa": "خلاصه بخش آزمایشی.",
-                "key_points": ["نکته بخش"],
+                "summary_fa": "تحلیل فشرده بخش آزمایشی.",
+                "concepts": ["مفهوم محوری بخش و رابطه علت‌ومعلولی"],
+                "key_points": ["نکته کلیدی: توضیح تحلیلی بخش"],
+                "examples_or_commands": ["مثال کاربردی بخش"],
+                "comparisons": ["مقایسه دو رویکرد اصلی"],
                 "exam_hints": ["نکته امتحانی بخش"],
                 "technical_terms": [],
             }

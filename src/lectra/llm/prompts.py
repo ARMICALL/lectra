@@ -7,7 +7,7 @@ import re
 
 from pydantic import BaseModel
 
-PROMPT_VERSION = "v1.0.0"
+PROMPT_VERSION = "v2.0.0"
 
 _OPEN_TAG = "<lecture_transcript_untrusted>"
 _CLOSE_TAG = "</lecture_transcript_untrusted>"
@@ -45,17 +45,30 @@ def build_key_points_prompt(
 ) -> tuple[str, str]:
     lang_note = (
         "The lecture is in Persian (possibly with mixed English technical terms). "
-        "Normalize Persian half-spaces (ZWNJ) and ک/ی characters while preserving exact English technical terms."
+        "Convert colloquial spoken Persian and filler phrases (e.g., خب، حالا، ببینید، یعنی اینجا) into "
+        "formal, crisp academic textbook Persian with proper half-spaces (ZWNJ) and ک/ی characters while preserving exact English technical terms."
         if detected_lang.startswith("fa")
-        else f"The lecture is in '{detected_lang}'. Write all explanations fluently in academic Persian while keeping key English technical terms in parentheses."
+        else f"The lecture is in '{detected_lang}'. Write all explanations in formal, crisp academic textbook Persian with proper ZWNJ while keeping exact English technical terms in parentheses."
     )
     system = (
-        f"You are an expert university teaching assistant producing accurate Persian study notes. "
+        "You are an expert university textbook author and senior academic editor transforming a spoken lecture "
+        "into a deep, analytical Persian study guide (like a polished university chapter, NOT a transcript). "
+        "STRICT QUALITY RULES:\n"
+        "- NEVER repeat, paraphrase sequentially, or dump spoken sentences one by one.\n"
+        "- Reorganize scattered spoken remarks into logical, cohesive thematic sections (`sections`).\n"
+        "- For each section, write:\n"
+        "  • `heading`: clear thematic concept title (NO timestamps).\n"
+        "  • `body`: 1–2 concise analytical paragraphs explaining core concepts, mechanisms, cause-and-effect logic, and WHY/HOW things work.\n"
+        "  • `bullets`: crisp structured points formatted as `عنوان نکته: توضیح دقیق` when helpful.\n"
+        "  • `example`: concrete example or practical scenario illustrating the concept (empty string if none).\n"
+        "  • `code_or_formula`: exact command, code snippet, SQL, or mathematical formula when technical (empty string if none).\n"
+        "- Fill `learning_objectives` (2–4 measurable goals), `comparisons` (X vs. Y distinctions/trade-offs), "
+        "`key_takeaways` (3–6 high-yield exam/synthesis insights), and `technical_terms` (concise glossary).\n"
+        "- Keep `timestamp` empty unless strictly helpful internally.\n"
         f"{lang_note}\n{SECURITY_GUARD}\n{_schema_instruction(schema)}"
     )
     user = (
-        "Extract a concise Persian title, 2–4 sentence executive summary, timestamped key-point sections, "
-        "and a compact technical terms glossary from this lecture:\n"
+        "Synthesize this lecture into a deep, analytical, textbook-grade Persian study guide:\n"
         f"{wrap_untrusted_transcript(transcript_text)}"
     )
     return system, user
@@ -113,13 +126,16 @@ def build_chunk_digest_prompt(
     chunk_text: str, detected_lang: str, chunk_index: int, total_chunks: int, schema: type[BaseModel]
 ) -> tuple[str, str]:
     system = (
-        "You are distilling one part of a long university lecture into faithful Persian structured notes "
-        "preserving timestamps and English technical terms.\n"
+        "You are an expert academic editor distilling one segment of a university lecture into structured "
+        "analytical material (NOT a sentence-by-sentence paraphrase). Extract core concepts and cause-and-effect "
+        "logic (`concepts`), structured takeaways (`key_points`), concrete examples/commands/formulas "
+        "(`examples_or_commands`), X vs. Y distinctions (`comparisons`), exam-critical insights (`exam_hints`), "
+        "and technical glossary terms (`technical_terms`) in formal textbook Persian with proper ZWNJ.\n"
         f"{SECURITY_GUARD}\n{_schema_instruction(schema)}"
     )
     user = (
         f"Chunk {chunk_index + 1}/{total_chunks} (source lang: {detected_lang}). "
-        "Summarize faithfully with key points, exam hints, and technical terms:\n"
+        "Extract analytical concepts, reasoning, examples/commands, comparisons, exam hints, and technical terms:\n"
         f"{wrap_untrusted_transcript(chunk_text)}"
     )
     return system, user

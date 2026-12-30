@@ -23,10 +23,11 @@ from lectra.bot.progress import ProgressEditor
 from lectra.bot.search_handlers import SearchPromptStore
 from lectra.bot.study_sessions import StudySessionStore
 from lectra.config import Settings
-from lectra.db.repository import Repository
+from lectra.db.repository import Repository, compute_l2_cache_key
 from lectra.export.file_cache import ExportFileCache
 from lectra.export.formatter import (
     RLM,
+    artifact_to_markdown,
     export_md,
     export_txt,
     format_duration_fa,
@@ -37,12 +38,13 @@ from lectra.export.pdf_exporter import (
     PDF_CACHE_VERSION,
     PDFExportError,
     artifact_to_pdf_payload,
-    build_pdf_payload,
     build_study_guide_pdf_payload,
+    has_structured_study_content,
     render_pdf_with_typst,
-    text_to_clean_paragraphs,
 )
-from lectra.llm.router import LLMAllProvidersFailedError
+from lectra.llm.context import _row_to_full_transcript
+from lectra.llm.prompts import PROMPT_VERSION
+from lectra.llm.router import LLMAllProvidersFailedError, LLMRouter
 from lectra.worker.pipeline import LecturePipeline
 from lectra.worker.queue import JobQueue
 
@@ -62,6 +64,11 @@ _KIND_FILENAMES = {
     "ex": "exam_points",
     "si": "si_digest",
 }
+_ANALYTICAL_SYNTHESIS_STATUS = f"{RLM}⏳ در حال تحلیل عمیق جلسه و نگارش جزوه PDF…"
+_STUDY_PDF_LLM_UNAVAILABLE = (
+    f"{RLM}⚠️ سرویس هوش مصنوعی موقتاً برای تحلیل و ساخت جزوه PDF در دسترس نیست.\n"
+    f"{RLM}💡 می‌توانید کمی بعد دوباره روی «📄 جزوه PDF» بزنید یا برای دریافت متن خام از دکمه «📃 متن کامل (TXT)» استفاده کنید."
+)
 
 
 def _safe_json_dict(raw: str | None) -> dict:
@@ -72,6 +79,10 @@ def _safe_json_dict(raw: str | None) -> dict:
         return parsed if isinstance(parsed, dict) else {}
     except json.JSONDecodeError:
         return {}
+
+
+def _is_meaningful_key_points(kp_json: dict) -> bool:
+    return bool(kp_json.get("sections") or kp_json.get("executive_summary_fa"))
 
 
 async def _load_owned_job(callback: CallbackQuery, repo: Repository, job_id: int):
@@ -177,9 +188,105 @@ async def handle_retry_llm_cb(
     await callback.message.answer(summary_html, parse_mode="HTML", reply_markup=kb)
 
 
+async def _ensure_analytical_key_points(
+    callback: CallbackQuery,
+    tid: int,
+    t_row: dict,
+    repo: Repository,
+    llm_router: LLMRouter | None,
+) -> dict | None:
+    """Returns fresh v2.0.0 analytical key_points, synthesizing on demand if missing/stale."""
+    existing_art = await repo.get_artifact_for_transcript(tid, "key_points")
+    existing_json = _safe_json_dict(existing_art.get("content_json") if existing_art else None)
+    existing_ver = str(existing_art.get("prompt_version") or "") if existing_art else ""
+
+    if existing_ver == PROMPT_VERSION and _is_meaningful_key_points(existing_json):
+        return existing_json
+
+    if llm_router is None:
+        return existing_json if _is_meaningful_key_points(existing_json) else None
+
+    assert callback.message is not None
+    status_msg = await callback.message.answer(_ANALYTICAL_SYNTHESIS_STATUS, parse_mode="HTML")
+    try:
+        tr = _row_to_full_transcript(t_row)
+        kp_out, meta = await llm_router.generate_key_points(tr)
+        kp_json = kp_out.model_dump()
+        cache_key = compute_l2_cache_key(
+            str(t_row["transcript_sha256"]), PROMPT_VERSION, "key_points", "fa"
+        )
+        await repo.save_artifact(
+            cache_key=cache_key,
+            transcript_id=tid,
+            task_mode="key_points",
+            prompt_version=PROMPT_VERSION,
+            target_lang="fa",
+            provider=meta.provider,
+            model_id=meta.model_id,
+            content_md=artifact_to_markdown("key_points", kp_json),
+            content_json=json.dumps(kp_json, ensure_ascii=False),
+            input_tokens=meta.input_tokens,
+            output_tokens=meta.output_tokens,
+            latency_ms=meta.latency_ms,
+        )
+        return kp_json
+    except LLMAllProvidersFailedError:
+        logger.warning("On-demand analytical synthesis unavailable for transcript %s", tid)
+        return existing_json if _is_meaningful_key_points(existing_json) else None
+    except Exception:
+        logger.exception("On-demand analytical synthesis failed for transcript %s", tid)
+        return existing_json if _is_meaningful_key_points(existing_json) else None
+    finally:
+        with contextlib.suppress(TelegramBadRequest):
+            await status_msg.delete()
+
+
+async def _send_study_guide_pdf(
+    callback: CallbackQuery,
+    job_id: int,
+    tid: int,
+    title: str,
+    meta_line: str,
+    t_row: dict,
+    repo: Repository,
+    settings: Settings,
+    llm_router: LLMRouter | None,
+) -> None:
+    assert callback.message is not None
+    assert callback.from_user is not None
+    filename = f"lectra_{job_id}_study_guide.pdf"
+    user_id = int(callback.from_user.id)
+    cache = ExportFileCache(settings.resolved_export_cache_dir)
+    cache_kind = f"kp_{PDF_CACHE_VERSION}"
+
+    cached_pdf = cache.get(user_id, job_id, cache_kind, "pdf")
+    if cached_pdf is not None:
+        await callback.message.answer_document(BufferedInputFile(cached_pdf, filename))
+        return
+
+    kp_json = await _ensure_analytical_key_points(callback, tid, t_row, repo, llm_router)
+    cheat_row = await repo.get_study_artifact(tid, "cheat_sheet")
+    exam_row = await repo.get_artifact_for_transcript(tid, "exam_points")
+    payload = build_study_guide_pdf_payload(
+        key_points=kp_json,
+        cheat_sheet=_safe_json_dict(cheat_row.get("content_json") if cheat_row else None),
+        exam_points=_safe_json_dict(exam_row.get("content_json") if exam_row else None),
+        fallback_title=title,
+        meta_line=meta_line,
+    )
+    if not has_structured_study_content(payload):
+        await callback.message.answer(_STUDY_PDF_LLM_UNAVAILABLE, parse_mode="HTML")
+        return
+
+    await _send_pdf(callback, job_id, "kp", payload, filename, settings)
+
+
 @router.callback_query(lambda c: parse_artifact_callback(c.data) is not None)
 async def handle_artifact_cb(
-    callback: CallbackQuery, repo: Repository, settings: Settings
+    callback: CallbackQuery,
+    repo: Repository,
+    settings: Settings,
+    llm_router: LLMRouter | None = None,
 ) -> None:
     parsed = parse_artifact_callback(callback.data)
     assert parsed is not None
@@ -215,13 +322,16 @@ async def handle_artifact_cb(
             data = export_md(title, text)
             await callback.message.answer_document(BufferedInputFile(data, f"{base_name}.md"))
         elif fmt == "pdf":
-            payload = build_pdf_payload(
-                title=title,
-                kind_label="متن پاک‌سازی‌شده جلسه",
-                meta_line=meta_line,
-                paragraphs=text_to_clean_paragraphs(text),
+            # Never dump raw transcript sentences into PDF; synthesize analytical study guide.
+            await _send_study_guide_pdf(
+                callback, job_id, tid, title, meta_line, t_row, repo, settings, llm_router
             )
-            await _send_pdf(callback, job_id, "tr", payload, f"{base_name}.pdf", settings)
+        return
+
+    if kind == "kp" and fmt == "pdf":
+        await _send_study_guide_pdf(
+            callback, job_id, tid, title, meta_line, t_row, repo, settings, llm_router
+        )
         return
 
     mode = _KIND_TO_MODE[kind]
@@ -243,19 +353,7 @@ async def handle_artifact_cb(
                 BufferedInputFile(content_md.encode("utf-8"), f"{base_name}.md")
             )
     elif fmt == "pdf":
-        if kind == "kp":
-            cheat_row = await repo.get_study_artifact(tid, "cheat_sheet")
-            exam_row = await repo.get_artifact_for_transcript(tid, "exam_points")
-            payload = build_study_guide_pdf_payload(
-                key_points=content_json,
-                cheat_sheet=_safe_json_dict(cheat_row.get("content_json") if cheat_row else None),
-                exam_points=_safe_json_dict(exam_row.get("content_json") if exam_row else None),
-                fallback_title=title,
-                fallback_plain_text=str(t_row.get("plain_text") or ""),
-                meta_line=meta_line,
-            )
-        else:
-            payload = artifact_to_pdf_payload(mode, content_json, meta_line=meta_line)
+        payload = artifact_to_pdf_payload(mode, content_json, meta_line=meta_line)
         await _send_pdf(callback, job_id, kind, payload, f"{base_name}.pdf", settings)
 
 

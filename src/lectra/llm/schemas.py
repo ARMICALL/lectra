@@ -115,10 +115,18 @@ def _clamp_poll_text(value: str, max_len: int) -> str:
     return cleaned[: max(1, max_len - 1)].rstrip() + "…"
 
 
+class KeyComparison(_CoercingBaseModel):
+    topic: str
+    items: list[str] = Field(default_factory=list)
+
+
 class SummarySection(_CoercingBaseModel):
     timestamp: str = ""
     heading: str
+    body: str = ""
     bullets: list[str] = Field(default_factory=list)
+    example: str = ""
+    code_or_formula: str = ""
 
 
 class TechnicalTerm(_CoercingBaseModel):
@@ -130,7 +138,10 @@ class TechnicalTerm(_CoercingBaseModel):
 class KeyPointsOutput(_CoercingBaseModel):
     title_fa: str
     executive_summary_fa: str
+    learning_objectives: list[str] = Field(default_factory=list)
     sections: list[SummarySection] = Field(default_factory=list)
+    comparisons: list[KeyComparison] = Field(default_factory=list)
+    key_takeaways: list[str] = Field(default_factory=list)
     technical_terms: list[TechnicalTerm] = Field(default_factory=list)
 
 
@@ -177,7 +188,10 @@ class CleanedTranscriptChunkOutput(_CoercingBaseModel):
 
 class ChunkDigestOutput(_CoercingBaseModel):
     summary_fa: str
+    concepts: list[str] = Field(default_factory=list)
     key_points: list[str] = Field(default_factory=list)
+    examples_or_commands: list[str] = Field(default_factory=list)
+    comparisons: list[str] = Field(default_factory=list)
     exam_hints: list[str] = Field(default_factory=list)
     technical_terms: list[TechnicalTerm] = Field(default_factory=list)
 

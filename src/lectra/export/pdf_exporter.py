@@ -1,4 +1,4 @@
-"""Sandboxed Typst Persian RTL study-guide PDF exporter (JSON-only data binding)."""
+"""Sandboxed Typst Persian RTL analytical study-guide PDF exporter (JSON-only binding)."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-# Bump whenever the Typst template or payload layout changes so stale cached PDFs regenerate.
-PDF_CACHE_VERSION = "v2"
+# Bump whenever the Typst template or analytical payload layout changes.
+PDF_CACHE_VERSION = "v3"
 
 _RANGE_CUE_RE = re.compile(
     r"\b\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?\s*-->\s*\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?\b"
@@ -55,7 +55,7 @@ def _clean_str_list(items: Any) -> list[str]:
 
 
 def text_to_clean_paragraphs(text: str, *, max_para_chars: int = 550) -> list[dict[str, str]]:
-    """Converts raw transcript text into clean, timestamp-free flowing paragraphs."""
+    """Converts text into clean, timestamp-free flowing paragraphs (for translations/prose)."""
     cleaned = strip_timestamps(text)
     if not cleaned:
         return []
@@ -79,16 +79,31 @@ def text_to_clean_paragraphs(text: str, *, max_para_chars: int = 550) -> list[di
     return paragraphs
 
 
+def _normalize_comparisons(raw_comps: Any) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if not raw_comps:
+        return out
+    for c in raw_comps:
+        if not isinstance(c, dict):
+            continue
+        topic = strip_timestamps(c.get("topic"))
+        items = _clean_str_list(c.get("items") if "items" in c else c.get("points"))
+        if topic or items:
+            out.append({"topic": topic, "items": items})
+    return out
+
+
 def _normalize_cheat_sheet(cheat_sheet: dict[str, Any] | None) -> dict[str, Any]:
     cs = cheat_sheet if isinstance(cheat_sheet, dict) else {}
     raw_comps = cs.get("comparisons") or []
     comparisons = [
         {
             "topic": strip_timestamps(c.get("topic")),
-            "points": _clean_str_list(c.get("points")),
+            "points": _clean_str_list(c.get("points") if "points" in c else c.get("items")),
         }
         for c in raw_comps
-        if isinstance(c, dict) and (strip_timestamps(c.get("topic")) or _clean_str_list(c.get("points")))
+        if isinstance(c, dict)
+        and (strip_timestamps(c.get("topic")) or _clean_str_list(c.get("points") or c.get("items")))
     ]
     return {
         "key_definitions": _clean_str_list(cs.get("key_definitions")),
@@ -104,7 +119,10 @@ def build_pdf_payload(
     kind_label: str,
     meta_line: str | None = None,
     summary: str | None = None,
+    learning_objectives: list[str] | None = None,
     sections: list[dict[str, Any]] | None = None,
+    comparisons: list[dict[str, Any]] | None = None,
+    key_takeaways: list[str] | None = None,
     cheat_sheet: dict[str, Any] | None = None,
     questions: list[dict[str, Any]] | None = None,
     terms: list[dict[str, Any]] | None = None,
@@ -118,12 +136,16 @@ def build_pdf_payload(
         heading = strip_timestamps(s.get("heading"))
         body = strip_timestamps(s.get("body"))
         bullets = _clean_str_list(s.get("bullets"))
-        if heading or body or bullets:
+        example = strip_timestamps(s.get("example"))
+        code_or_formula = _str(s.get("code_or_formula")).strip()
+        if heading or body or bullets or example or code_or_formula:
             clean_sections.append(
                 {
                     "heading": heading,
                     "body": body,
                     "bullets": bullets,
+                    "example": example,
+                    "code_or_formula": code_or_formula,
                 }
             )
 
@@ -159,16 +181,31 @@ def build_pdf_payload(
             clean_paragraphs.append({"text": txt})
 
     return {
-        "title": strip_timestamps(title) or "جزوه مطالعه",
+        "title": strip_timestamps(title) or "جزوه تحلیلی جلسه",
         "kind_label": _str(kind_label).strip(),
         "meta_line": _str(meta_line).strip(),
         "summary": strip_timestamps(summary),
+        "learning_objectives": _clean_str_list(learning_objectives),
         "sections": clean_sections,
+        "comparisons": _normalize_comparisons(comparisons),
+        "key_takeaways": _clean_str_list(key_takeaways),
         "cheat_sheet": _normalize_cheat_sheet(cheat_sheet),
         "questions": clean_questions,
         "terms": clean_terms,
         "paragraphs": clean_paragraphs,
     }
+
+
+def has_structured_study_content(payload: dict[str, Any]) -> bool:
+    """True only if the payload contains real analytical/structured study material."""
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("summary") or payload.get("sections") or payload.get("comparisons"):
+        return True
+    if payload.get("key_takeaways") or payload.get("questions"):
+        return True
+    cs = payload.get("cheat_sheet") or {}
+    return any(cs.get(k) for k in ("key_definitions", "formulas", "exam_traps", "comparisons"))
 
 
 def build_study_guide_pdf_payload(
@@ -177,19 +214,31 @@ def build_study_guide_pdf_payload(
     cheat_sheet: dict[str, Any] | None = None,
     exam_points: dict[str, Any] | None = None,
     fallback_title: str | None = None,
-    fallback_plain_text: str = "",
     meta_line: str = "",
 ) -> dict[str, Any]:
-    """Combines structured LLM study artifacts into a unified Gemini-style study guide payload."""
+    """Combines structured LLM artifacts into a rich analytical PDF (NEVER dumps raw transcript)."""
     kp = key_points if isinstance(key_points, dict) else {}
     ex = exam_points if isinstance(exam_points, dict) else {}
     cs = _normalize_cheat_sheet(cheat_sheet)
 
-    title = kp.get("title_fa") or ex.get("title_fa") or fallback_title or "جزوه مطالعه"
+    title = kp.get("title_fa") or ex.get("title_fa") or fallback_title or "جزوه تحلیلی جلسه"
     summary = kp.get("executive_summary_fa") or ""
+    learning_objectives = list(kp.get("learning_objectives") or [])
     sections = list(kp.get("sections") or [])
+    key_takeaways = list(kp.get("key_takeaways") or [])
     terms = list(kp.get("technical_terms") or [])
     questions = list(ex.get("high_yield_questions") or [])
+
+    # Merge comparisons from key_points and cheat_sheet without duplicating topics.
+    merged_comparisons = _normalize_comparisons(kp.get("comparisons"))
+    seen_topics = {c["topic"].lower() for c in merged_comparisons if c["topic"]}
+    cs_only_comparisons = []
+    for comp in cs["comparisons"]:
+        t_low = comp["topic"].lower()
+        if t_low and t_low in seen_topics:
+            continue
+        cs_only_comparisons.append(comp)
+    cs["comparisons"] = cs_only_comparisons
 
     # Enrich cheat sheet formulas with exam_points formulas if not already duplicated.
     ex_formulas = _clean_str_list(ex.get("formulas_or_definitions"))
@@ -200,24 +249,22 @@ def build_study_guide_pdf_payload(
                 cs["formulas"].append(item)
                 seen.add(item.lower())
 
-    # If no structured key_points exist, gracefully fall back to high_yield_topics or clean prose.
-    paragraphs: list[dict[str, str]] = []
     if not sections and ex.get("high_yield_topics"):
         sections.append({"heading": "مباحث پرتکرار امتحان", "bullets": ex["high_yield_topics"]})
-    if not summary and not sections and fallback_plain_text:
-        paragraphs = text_to_clean_paragraphs(fallback_plain_text)
 
-    kind_label = "جزوه جامع مطالعه" if (summary or sections) else "متن پاک‌سازی‌شده جلسه"
     return build_pdf_payload(
         title=title,
-        kind_label=kind_label,
+        kind_label="جزوه تحلیلی و آموزشی",
         meta_line=meta_line,
         summary=summary,
+        learning_objectives=learning_objectives,
         sections=sections,
+        comparisons=merged_comparisons,
+        key_takeaways=key_takeaways,
         cheat_sheet=cs,
         questions=questions,
         terms=terms,
-        paragraphs=paragraphs,
+        paragraphs=[],
     )
 
 
