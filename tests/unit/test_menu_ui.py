@@ -12,6 +12,7 @@ from aiogram.methods import EditMessageText
 from aiogram.types import MenuButtonCommands, Message
 
 from lectra.__main__ import BOT_COMMANDS, register_bot_commands, register_chat_menu_button
+from lectra.bot.keyboards import parse_chat_callback
 from lectra.bot.menu_handlers import (
     build_history_view,
     handle_menu_callback,
@@ -52,6 +53,9 @@ def _make_callback(user_id: int, data: str, message: object | None = None) -> Ma
     cb.answer = AsyncMock()
     if message is None:
         msg = MagicMock(spec=Message)
+        msg.message_id = 42
+        msg.chat = MagicMock()
+        msg.chat.id = user_id
         msg.edit_text = AsyncMock()
         cb.message = msg
     else:
@@ -80,9 +84,10 @@ def test_all_menu_keyboards_stay_under_64_bytes_and_parse():
             assert btn.callback_data is not None
             raw = btn.callback_data.encode("utf-8")
             assert len(raw) <= 64, f"callback_data exceeds 64B: {btn.callback_data}"
-            assert parse_menu_callback(btn.callback_data) is not None, (
-                f"Failed to parse {btn.callback_data}"
-            )
+            assert (
+                parse_menu_callback(btn.callback_data) is not None
+                or parse_chat_callback(btn.callback_data) is not None
+            ), f"Failed to parse {btn.callback_data}"
 
     # Job detail & summary back reuse a:<id>:... and r:<id>:llm callbacks alongside menu:*
     for kb in (

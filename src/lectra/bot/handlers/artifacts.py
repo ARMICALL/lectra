@@ -7,11 +7,18 @@ import html
 import json
 import logging
 
-from aiogram import Router
+from aiogram import Bot, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import BufferedInputFile, CallbackQuery, Message
 
+from lectra.bot.chat_cleaner import (
+    ARTIFACT_ROLES,
+    auto_delete_caption_note,
+    clear_by_role,
+    track_message,
+)
 from lectra.bot.keyboards import (
+    build_close_keyboard,
     build_result_keyboard,
     parse_artifact_callback,
     parse_cancel_callback,
@@ -139,17 +146,20 @@ async def handle_cancel_cb(
             reply_markup=main_kb,
             disable_web_page_preview=True,
         )
+        await track_message(repo, user_id, msg.chat.id, msg.message_id, "panel")
     except TelegramBadRequest as exc:
         if "message is not modified" in str(exc).lower():
             return
         with contextlib.suppress(TelegramBadRequest):
             await msg.delete()
-        await msg.answer(
+        new_msg = await msg.answer(
             MENU_HOME_TEXT,
             parse_mode="HTML",
             reply_markup=main_kb,
             disable_web_page_preview=True,
         )
+        if isinstance(new_msg, Message) and getattr(new_msg, "message_id", None):
+            await track_message(repo, user_id, msg.chat.id, new_msg.message_id, "panel")
 
 
 @router.callback_query(lambda c: parse_retry_llm_callback(c.data) is not None)
@@ -251,6 +261,7 @@ async def _send_study_guide_pdf(
     repo: Repository,
     settings: Settings,
     llm_router: LLMRouter | None,
+    bot: Bot | None = None,
 ) -> None:
     assert callback.message is not None
     assert callback.from_user is not None
@@ -261,7 +272,7 @@ async def _send_study_guide_pdf(
 
     cached_pdf = cache.get(user_id, job_id, cache_kind, "pdf")
     if cached_pdf is not None:
-        await callback.message.answer_document(BufferedInputFile(cached_pdf, filename))
+        await _deliver_ephemeral_doc(callback, cached_pdf, filename, repo, bot=bot)
         return
 
     kp_json = await _ensure_analytical_key_points(callback, tid, t_row, repo, llm_router)
@@ -278,7 +289,35 @@ async def _send_study_guide_pdf(
         await callback.message.answer(_STUDY_PDF_LLM_UNAVAILABLE, parse_mode="HTML")
         return
 
-    await _send_pdf(callback, job_id, "kp", payload, filename, settings)
+    await _send_pdf(callback, job_id, "kp", payload, filename, settings, repo=repo, bot=bot)
+
+
+async def _deliver_ephemeral_doc(
+    callback: CallbackQuery,
+    data: bytes,
+    filename: str,
+    repo: Repository | None = None,
+    bot: Bot | None = None,
+) -> None:
+    assert callback.message is not None
+    assert callback.from_user is not None
+    user_id = int(callback.from_user.id)
+    chat_id = callback.message.chat.id if isinstance(callback.message, Message) else user_id
+    mode = "smart"
+    if repo is not None:
+        mode = await repo.get_clean_chat_mode(user_id)
+        if bot is not None and mode == "smart":
+            await clear_by_role(bot, repo, user_id, chat_id, ARTIFACT_ROLES)
+    caption = auto_delete_caption_note(mode) if repo is not None else None
+    sent = await callback.message.answer_document(
+        BufferedInputFile(data, filename),
+        caption=caption,
+        reply_markup=build_close_keyboard(),
+    )
+    if repo is not None and sent is not None and isinstance(getattr(sent, "message_id", None), int):
+        await track_message(
+            repo, user_id, chat_id, sent.message_id, "artifact", mode=mode, apply_auto_timer=True
+        )
 
 
 @router.callback_query(lambda c: parse_artifact_callback(c.data) is not None)
@@ -287,6 +326,7 @@ async def handle_artifact_cb(
     repo: Repository,
     settings: Settings,
     llm_router: LLMRouter | None = None,
+    bot: Bot | None = None,
 ) -> None:
     parsed = parse_artifact_callback(callback.data)
     assert parsed is not None
@@ -317,20 +357,20 @@ async def handle_artifact_cb(
         text = str(t_row["plain_text"])
         if fmt == "txt":
             data = export_txt(text)
-            await callback.message.answer_document(BufferedInputFile(data, f"{base_name}.txt"))
+            await _deliver_ephemeral_doc(callback, data, f"{base_name}.txt", repo, bot=bot)
         elif fmt == "md":
             data = export_md(title, text)
-            await callback.message.answer_document(BufferedInputFile(data, f"{base_name}.md"))
+            await _deliver_ephemeral_doc(callback, data, f"{base_name}.md", repo, bot=bot)
         elif fmt == "pdf":
             # Never dump raw transcript sentences into PDF; synthesize analytical study guide.
             await _send_study_guide_pdf(
-                callback, job_id, tid, title, meta_line, t_row, repo, settings, llm_router
+                callback, job_id, tid, title, meta_line, t_row, repo, settings, llm_router, bot=bot
             )
         return
 
     if kind == "kp" and fmt == "pdf":
         await _send_study_guide_pdf(
-            callback, job_id, tid, title, meta_line, t_row, repo, settings, llm_router
+            callback, job_id, tid, title, meta_line, t_row, repo, settings, llm_router, bot=bot
         )
         return
 
@@ -354,7 +394,7 @@ async def handle_artifact_cb(
             )
     elif fmt == "pdf":
         payload = artifact_to_pdf_payload(mode, content_json, meta_line=meta_line)
-        await _send_pdf(callback, job_id, kind, payload, f"{base_name}.pdf", settings)
+        await _send_pdf(callback, job_id, kind, payload, f"{base_name}.pdf", settings, repo=repo, bot=bot)
 
 
 async def _send_pdf(
@@ -364,6 +404,9 @@ async def _send_pdf(
     payload: dict,
     filename: str,
     settings: Settings,
+    *,
+    repo: Repository | None = None,
+    bot: Bot | None = None,
 ) -> None:
     assert callback.message is not None
     assert callback.from_user is not None
@@ -372,7 +415,7 @@ async def _send_pdf(
     cache_kind = f"{kind}_{PDF_CACHE_VERSION}"
     cached_pdf = cache.get(user_id, job_id, cache_kind, "pdf")
     if cached_pdf is not None:
-        await callback.message.answer_document(BufferedInputFile(cached_pdf, filename))
+        await _deliver_ephemeral_doc(callback, cached_pdf, filename, repo, bot=bot)
         return
     try:
         pdf_bytes = await render_pdf_with_typst(
@@ -383,7 +426,7 @@ async def _send_pdf(
             timeout_sec=settings.pdf_timeout_sec,
         )
         cache.put(user_id, job_id, cache_kind, "pdf", pdf_bytes)
-        await callback.message.answer_document(BufferedInputFile(pdf_bytes, filename))
+        await _deliver_ephemeral_doc(callback, pdf_bytes, filename, repo, bot=bot)
     except PDFExportError as exc:
         logger.warning("PDF export failed: %s", exc)
         await callback.message.answer(

@@ -7,16 +7,26 @@ import json
 import logging
 import math
 
-from aiogram import Router
+from aiogram import Bot, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
+from lectra.bot.chat_cleaner import (
+    ARTIFACT_ROLES,
+    cleanup_chat,
+    clear_by_role,
+    dismiss_message,
+    replace_panel,
+    track_message,
+)
+from lectra.bot.keyboards import parse_chat_callback
 from lectra.bot.menu_keyboards import (
     GUIDE_MAX_STEP,
     GUIDE_MIN_STEP,
     HISTORY_PAGE_SIZE,
     build_back_home_keyboard,
+    build_chat_settings_keyboard,
     build_guide_keyboard,
     build_history_keyboard,
     build_job_detail_keyboard,
@@ -28,12 +38,16 @@ from lectra.bot.menu_keyboards import (
     parse_menu_callback,
 )
 from lectra.bot.messages_fa import (
+    CHAT_CLEANED_TOAST,
+    CHAT_CLOSE_DENIED,
+    CHAT_MODE_UPDATED_TOAST,
     MENU_ABOUT_TEXT,
     MENU_GUIDE_STEPS,
     MENU_HOME_TEXT,
     MENU_NEW_GUIDANCE,
     MENU_NEW_TEXT,
     MENU_SEARCH_PROMPT,
+    render_chat_settings_text,
     render_history_text,
     render_job_detail_text,
     render_quota_text,
@@ -115,21 +129,39 @@ async def build_history_view(
 
 
 @router.message(Command("menu"))
-async def cmd_menu(message: Message, settings: Settings | None = None) -> None:
+async def cmd_menu(
+    message: Message,
+    bot: Bot | None = None,
+    repo: Repository | None = None,
+    settings: Settings | None = None,
+) -> None:
     webapp_url = settings.safe_webapp_url if settings is not None else ""
+    kb = build_main_menu_keyboard(webapp_url=webapp_url)
+    if bot is not None and repo is not None and message.from_user is not None:
+        await replace_panel(
+            bot, repo, int(message.from_user.id), message.chat.id, MENU_HOME_TEXT, kb
+        )
+        return
     await message.answer(
         MENU_HOME_TEXT,
         parse_mode="HTML",
-        reply_markup=build_main_menu_keyboard(webapp_url=webapp_url),
+        reply_markup=kb,
         disable_web_page_preview=True,
     )
 
 
 @router.message(Command("history"))
-async def cmd_history(message: Message, repo: Repository) -> None:
+async def cmd_history(
+    message: Message,
+    repo: Repository,
+    bot: Bot | None = None,
+) -> None:
     if message.from_user is None:
         return
     text, kb = await build_history_view(repo, message.from_user.id, 0)
+    if bot is not None:
+        await replace_panel(bot, repo, int(message.from_user.id), message.chat.id, text, kb)
+        return
     await message.answer(
         text,
         parse_mode="HTML",
@@ -138,12 +170,74 @@ async def cmd_history(message: Message, repo: Repository) -> None:
     )
 
 
+@router.callback_query(lambda c: parse_chat_callback(c.data) is not None)
+async def handle_chat_callback(
+    callback: CallbackQuery,
+    bot: Bot,
+    repo: Repository,
+    settings: Settings | None = None,
+) -> None:
+    route = parse_chat_callback(callback.data)
+    if route is None or callback.from_user is None or not isinstance(callback.message, Message):
+        await safe_answer(callback)
+        return
+
+    user_id = int(callback.from_user.id)
+    chat_id = callback.message.chat.id
+    webapp_url = settings.safe_webapp_url if settings is not None else ""
+
+    if route.action == "close":
+        target_id = route.message_id if route.message_id is not None else callback.message.message_id
+        ok = await dismiss_message(bot, repo, user_id, chat_id, target_id)
+        if not ok:
+            await safe_answer(callback, CHAT_CLOSE_DENIED, show_alert=True)
+            return
+        await safe_answer(callback)
+        return
+
+    if route.action == "clean":
+        await safe_answer(callback, CHAT_CLEANED_TOAST)
+        # Ensure the clicked panel itself is removed cleanly too.
+        await track_message(repo, user_id, chat_id, callback.message.message_id, "panel")
+        await cleanup_chat(bot, repo, user_id, chat_id)
+        msg = await bot.send_message(
+            chat_id=chat_id,
+            text=MENU_HOME_TEXT,
+            parse_mode="HTML",
+            reply_markup=build_main_menu_keyboard(webapp_url=webapp_url),
+            disable_web_page_preview=True,
+        )
+        await track_message(repo, user_id, chat_id, msg.message_id, "panel")
+        return
+
+    if route.action == "settings":
+        mode = await repo.get_clean_chat_mode(user_id)
+        await safe_edit_menu(
+            callback, render_chat_settings_text(mode), build_chat_settings_keyboard(mode)
+        )
+        await track_message(repo, user_id, chat_id, callback.message.message_id, "panel")
+        await safe_answer(callback)
+        return
+
+    if route.action == "mode" and route.mode is not None:
+        saved = await repo.set_clean_chat_mode(user_id, route.mode)
+        await safe_edit_menu(
+            callback, render_chat_settings_text(saved), build_chat_settings_keyboard(saved)
+        )
+        await track_message(repo, user_id, chat_id, callback.message.message_id, "panel")
+        await safe_answer(callback, CHAT_MODE_UPDATED_TOAST)
+        return
+
+    await safe_answer(callback)
+
+
 @router.callback_query(lambda c: parse_menu_callback(c.data) is not None)
 async def handle_menu_callback(
     callback: CallbackQuery,
     repo: Repository,
     search_prompts: SearchPromptStore | None = None,
     settings: Settings | None = None,
+    bot: Bot | None = None,
 ) -> None:
     route = parse_menu_callback(callback.data)
     if route is None or callback.from_user is None:
@@ -152,6 +246,8 @@ async def handle_menu_callback(
 
     user_id = int(callback.from_user.id)
     webapp_url = settings.safe_webapp_url if settings is not None else ""
+    if isinstance(callback.message, Message):
+        await track_message(repo, user_id, callback.message.chat.id, callback.message.message_id, "panel")
 
     if route.action == "home":
         await safe_edit_menu(
@@ -193,6 +289,10 @@ async def handle_menu_callback(
         if detail is None or int(detail["user_id"]) != user_id:
             await safe_answer(callback, "دسترسی مجاز نیست.", show_alert=True)
             return
+        if bot is not None and isinstance(callback.message, Message):
+            mode = await repo.get_clean_chat_mode(user_id)
+            if mode == "smart":
+                await clear_by_role(bot, repo, user_id, callback.message.chat.id, ARTIFACT_ROLES)
         kb = build_job_detail_keyboard(
             job_id=job_id,
             page=page,

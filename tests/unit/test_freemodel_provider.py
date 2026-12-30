@@ -84,8 +84,8 @@ def test_freemodel_custom_base_url_and_model_in_default_order():
         groq_api_key="q-key",
     )
     providers = build_providers_from_settings(settings)
-    assert [p.name for p in providers] == ["gemini", "freemodel", "groq"]
-    fm = providers[1]
+    assert [p.name for p in providers] == ["freemodel", "gemini", "groq"]
+    fm = providers[0]
     assert isinstance(fm, OpenAICompatibleProvider)
     assert fm.base_url == "https://custom.freemodel.example/v1"
     assert fm.model_id == "custom-model"
@@ -99,11 +99,11 @@ def test_freemodel_chunk_target_and_concurrency_cap():
         model_id="deepseek-v4.1-flash-1017",
     )
     router_high = LLMRouter([fm], max_concurrency=8, chunk_target_tokens=16000)
-    assert 12000 <= router_high._effective_chunk_target(fm) <= 16000
+    assert router_high._effective_chunk_target(fm) == 5500
     assert router_high._effective_concurrency([fm]) == 3
 
     router_low = LLMRouter([fm], max_concurrency=2, chunk_target_tokens=14000)
-    assert router_low._effective_chunk_target(fm) == 14000
+    assert router_low._effective_chunk_target(fm) == 5500
     assert router_low._effective_concurrency([fm]) == 2
 
 

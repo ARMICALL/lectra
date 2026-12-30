@@ -1,4 +1,4 @@
-"""Callback handler for Word (.docx) export."""
+"""Callback handler for Word (.docx) export with ephemeral Clean Chat tracking."""
 
 from __future__ import annotations
 
@@ -6,11 +6,17 @@ import contextlib
 import json
 import logging
 
-from aiogram import Router
+from aiogram import Bot, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import BufferedInputFile, CallbackQuery, FSInputFile, Message
 
-from lectra.bot.keyboards import parse_export_callback
+from lectra.bot.chat_cleaner import (
+    ARTIFACT_ROLES,
+    auto_delete_caption_note,
+    clear_by_role,
+    track_message,
+)
+from lectra.bot.keyboards import build_close_keyboard, parse_export_callback
 from lectra.bot.messages_fa import (
     EXPORT_DOCX_ERROR,
     EXPORT_NO_TRANSCRIPT,
@@ -43,6 +49,7 @@ async def handle_export_callback(
     callback: CallbackQuery,
     repo: Repository,
     settings: Settings,
+    bot: Bot | None = None,
 ) -> None:
     route = parse_export_callback(callback.data)
     if route is None or callback.from_user is None or not isinstance(callback.message, Message):
@@ -69,7 +76,7 @@ async def handle_export_callback(
 
     await _safe_answer(callback)
     if route.fmt == "docx":
-        await _handle_docx_export(callback.message, route.job_id, job, t_row, repo, settings)
+        await _handle_docx_export(callback.message, route.job_id, job, t_row, repo, settings, bot=bot)
 
 
 async def _handle_docx_export(
@@ -79,17 +86,35 @@ async def _handle_docx_export(
     t_row: dict,
     repo: Repository,
     settings: Settings,
+    *,
+    bot: Bot | None = None,
 ) -> None:
+    user_id = int(job["user_id"])
+    chat_id = msg.chat.id if hasattr(msg, "chat") and msg.chat is not None else user_id
+    mode = await repo.get_clean_chat_mode(user_id)
+    if bot is not None and mode == "smart":
+        await clear_by_role(bot, repo, user_id, chat_id, ARTIFACT_ROLES)
+
     status_msg = await msg.answer(EXPORT_PREPARING_DOCX, parse_mode="HTML")
+    if isinstance(getattr(status_msg, "message_id", None), int):
+        await track_message(repo, user_id, chat_id, status_msg.message_id, "status")
+
     doc_path = None
+    caption = auto_delete_caption_note(mode)
+    close_kb = build_close_keyboard()
     try:
-        user_id = int(job["user_id"])
         cache = ExportFileCache(settings.resolved_export_cache_dir)
         cached_docx = cache.get(user_id, job_id, DOCX_CACHE_KIND, "docx")
         if cached_docx is not None:
-            await msg.answer_document(
-                BufferedInputFile(cached_docx, filename=f"lectra_{job_id}.docx")
+            sent = await msg.answer_document(
+                BufferedInputFile(cached_docx, filename=f"lectra_{job_id}.docx"),
+                caption=caption,
+                reply_markup=close_kb,
             )
+            if sent is not None and isinstance(getattr(sent, "message_id", None), int):
+                await track_message(
+                    repo, user_id, chat_id, sent.message_id, "artifact", mode=mode, apply_auto_timer=True
+                )
             return
 
         art = await repo.get_artifact_for_transcript(int(t_row["id"]), "key_points")
@@ -112,9 +137,15 @@ async def _handle_docx_export(
             plain_text=str(t_row.get("plain_text") or ""),
         )
         cache.put(user_id, job_id, DOCX_CACHE_KIND, "docx", doc_path.read_bytes())
-        await msg.answer_document(
-            FSInputFile(str(doc_path), filename=f"lectra_{job_id}.docx")
+        sent = await msg.answer_document(
+            FSInputFile(str(doc_path), filename=f"lectra_{job_id}.docx"),
+            caption=caption,
+            reply_markup=close_kb,
         )
+        if sent is not None and isinstance(getattr(sent, "message_id", None), int):
+            await track_message(
+                repo, user_id, chat_id, sent.message_id, "artifact", mode=mode, apply_auto_timer=True
+            )
     except Exception:
         logger.exception("DOCX export failed for job %s", job_id)
         await msg.answer(EXPORT_DOCX_ERROR, parse_mode="HTML")
@@ -123,3 +154,5 @@ async def _handle_docx_export(
             doc_path.unlink(missing_ok=True)
         with contextlib.suppress(TelegramBadRequest):
             await status_msg.delete()
+        if isinstance(getattr(status_msg, "message_id", None), int):
+            await repo.delete_tracked_records(chat_id, [status_msg.message_id])

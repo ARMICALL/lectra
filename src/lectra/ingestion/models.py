@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from lectra.asr.base import TranscriptResult
 
 
 class IngestionError(RuntimeError):
@@ -16,8 +20,9 @@ class IngestionError(RuntimeError):
 
 @dataclass(frozen=True)
 class ResolvedMedia:
-    local_path: Path
+    local_path: Path | None
     title: str
     duration_sec: float | None
     source_domain: str
     is_public_url: bool
+    pre_extracted_transcript: TranscriptResult | None = None

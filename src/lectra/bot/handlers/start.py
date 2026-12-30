@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from aiogram import Router
+from aiogram import Bot, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.types import Message
 
+from lectra.bot.chat_cleaner import replace_panel
 from lectra.bot.menu_handlers import build_quota_view
 from lectra.bot.menu_keyboards import build_guide_keyboard, build_main_menu_keyboard
 from lectra.bot.messages_fa import MENU_GUIDE_STEPS, MENU_HOME_TEXT, STUDY_CHAT_EXIT_OK
@@ -19,31 +20,59 @@ router = Router(name="start")
 
 
 @router.message(CommandStart())
-async def cmd_start(message: Message, settings: Settings | None = None) -> None:
+async def cmd_start(
+    message: Message,
+    bot: Bot | None = None,
+    repo: Repository | None = None,
+    settings: Settings | None = None,
+) -> None:
     webapp_url = settings.safe_webapp_url if settings is not None else ""
+    kb = build_main_menu_keyboard(webapp_url=webapp_url)
+    if bot is not None and repo is not None and message.from_user is not None:
+        await replace_panel(
+            bot, repo, int(message.from_user.id), message.chat.id, MENU_HOME_TEXT, kb
+        )
+        return
     await message.answer(
         MENU_HOME_TEXT,
         parse_mode="HTML",
-        reply_markup=build_main_menu_keyboard(webapp_url=webapp_url),
+        reply_markup=kb,
         disable_web_page_preview=True,
     )
 
 
 @router.message(Command("help"))
-async def cmd_help(message: Message) -> None:
+async def cmd_help(
+    message: Message,
+    bot: Bot | None = None,
+    repo: Repository | None = None,
+) -> None:
+    kb = build_guide_keyboard(1)
+    if bot is not None and repo is not None and message.from_user is not None:
+        await replace_panel(
+            bot, repo, int(message.from_user.id), message.chat.id, MENU_GUIDE_STEPS[1], kb
+        )
+        return
     await message.answer(
         MENU_GUIDE_STEPS[1],
         parse_mode="HTML",
-        reply_markup=build_guide_keyboard(1),
+        reply_markup=kb,
         disable_web_page_preview=True,
     )
 
 
 @router.message(Command("quota"))
-async def cmd_quota(message: Message, repo: Repository) -> None:
+async def cmd_quota(
+    message: Message,
+    repo: Repository,
+    bot: Bot | None = None,
+) -> None:
     if message.from_user is None:
         return
     text, kb = await build_quota_view(repo, message.from_user.id)
+    if bot is not None:
+        await replace_panel(bot, repo, int(message.from_user.id), message.chat.id, text, kb)
+        return
     await message.answer(
         text,
         parse_mode="HTML",

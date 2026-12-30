@@ -100,25 +100,31 @@ async def test_copy_on_hit_isolation_zero_quota_and_delete(tmp_path: Path, caplo
 
         # User 2 sends same file_unique_id with 0 quota remaining -> FREE cache hit!
         msg_bob = _make_audio_msg(2, "bob_file_id", "AgAD_SHARED_UNIQUE")
+        bot_bob = MagicMock()
+        bot_bob.delete_message = AsyncMock()
+        bot_bob.send_message = AsyncMock(return_value=SimpleNamespace(message_id=201))
         cfg = Settings(content_cache_enabled=True, content_cache_version="v1")
         with caplog.at_level("INFO"):
             await handle_upload(
                 msg_bob,
-                MagicMock(),
+                bot_bob,
                 repo,
                 JobQueue(MagicMock()),
                 UserCooldownLimiter(0.0),
                 cfg,
             )
         assert any("content_cache HIT" in r.getMessage() for r in caplog.records)
-        assert "از حافظه" in msg_bob.answer.await_args.args[0]
+        assert "از حافظه" in bot_bob.send_message.await_args.kwargs["text"]
         assert int((await repo.get_user(2))["weekly_used"]) == 1  # unchanged!
 
         # User 1 also gets independent Copy-on-Hit clone
         msg_alice = _make_audio_msg(1, "alice_file_id", "AgAD_SHARED_UNIQUE")
+        bot_alice = MagicMock()
+        bot_alice.delete_message = AsyncMock()
+        bot_alice.send_message = AsyncMock(return_value=SimpleNamespace(message_id=202))
         await handle_upload(
             msg_alice,
-            MagicMock(),
+            bot_alice,
             repo,
             JobQueue(MagicMock()),
             UserCooldownLimiter(0.0),

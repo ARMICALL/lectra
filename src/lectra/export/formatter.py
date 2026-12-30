@@ -70,10 +70,14 @@ def format_html_summary(
     duration_sec: float,
     cache_hit_level: int = 0,
     max_utf16: int = TELEGRAM_MAX_UTF16,
+    compact: bool = False,
 ) -> str:
     """Renders compact, HTML-escaped Persian RTL summary strictly within Telegram's 4096 limit."""
     title = _esc(key_points_json.get("title_fa", "گزارش جلسه"))
-    summary = _esc(key_points_json.get("executive_summary_fa", ""))
+    raw_summary = str(key_points_json.get("executive_summary_fa", "") or "").strip()
+    if compact and len(raw_summary) > 260:
+        raw_summary = raw_summary[:259].rstrip() + "…"
+    summary = _esc(raw_summary)
     lang_label = "فارسی" if detected_lang.startswith("fa") else _esc(detected_lang)
     cache_tag = " · از حافظه" if cache_hit_level > 0 else ""
 
@@ -83,10 +87,10 @@ def format_html_summary(
     )
     parts = [header]
     if summary:
-        parts.append(f"{RLM}📝 <b>خلاصه اجرایی:</b>\n{RLM}{summary}\n\n")
+        parts.append(f"{RLM}📝 <b>خلاصه تحلیلی:</b>\n{RLM}{summary}\n\n")
 
     sections = key_points_json.get("sections") or []
-    if sections:
+    if sections and not compact:
         parts.append(f"{RLM}🔑 <b>نکات کلیدی:</b>\n")
         for sec in sections[:8]:
             ts = _esc(sec.get("timestamp", ""))
@@ -96,9 +100,15 @@ def format_html_summary(
             for b in (sec.get("bullets") or [])[:4]:
                 block += f"{RLM}  – {_esc(b)}\n"
             parts.append(block)
+    elif sections and compact:
+        topics = " · ".join(
+            _esc(s.get("heading", "")) for s in sections[:4] if s.get("heading")
+        )
+        if topics:
+            parts.append(f"{RLM}🔑 <b>محورها:</b> {topics}\n")
 
     terms = key_points_json.get("technical_terms") or []
-    if terms:
+    if terms and not compact:
         term_str = "، ".join(
             f"{_esc(t.get('fa', ''))} (<code>{_esc(t.get('term', ''))}</code>)"
             for t in terms[:6]
@@ -107,7 +117,10 @@ def format_html_summary(
         if term_str:
             parts.append(f"\n{RLM}📚 <b>اصطلاحات مهم:</b> {term_str}\n")
 
-    footer = f"\n{RLM}⬇️ برای دریافت جزوه PDF، فایل Word، متن کامل، ترجمه، نکات امتحانی و جزوه SI از دکمه‌های زیر استفاده کنید."
+    footer = (
+        f"\n{RLM}📚 <i>این جلسه در «تاریخچه جزوه‌ها» ذخیره شده است.</i>\n"
+        f"{RLM}⬇️ برای دریافت جزوه PDF، فایل Word، آزمون، فلش‌کارت و مرور سریع از دکمه‌های زیر استفاده کنید."
+    )
 
     # Assemble safely under max_utf16
     body = ""

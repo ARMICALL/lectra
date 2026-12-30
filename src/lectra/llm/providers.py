@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Protocol, TypeVar
+from typing import Any, Protocol, TypeVar
 
 import httpx
 from pydantic import BaseModel
+
+logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -32,7 +36,7 @@ class LLMRateLimitError(LLMProviderError):
         self.retry_after_sec = retry_after_sec
 
 
-_STATUS_CODE_RE = re.compile(r"\b(408|429|500|502|503|504|529)\b")
+_STATUS_CODE_RE = re.compile(r"\b(401|402|403|408|413|429|500|502|503|504|529)\b")
 
 
 def _extract_status_code(exc: Exception) -> int | None:
@@ -49,6 +53,7 @@ class LLMUsage:
     input_tokens: int = 0
     output_tokens: int = 0
     latency_ms: int = 0
+    model_id: str | None = None
 
 
 class LLMProvider(Protocol):
@@ -82,29 +87,58 @@ def _parse_retry_after(value: str | None) -> float | None:
 
 
 class GeminiProvider:
-    """Uses modern google-genai >= 3.8 Interactions API (store=False, zero tools)."""
+    """Uses modern google-genai Interactions API with multi-key rotation and model fallback."""
 
     name = "gemini"
 
     def __init__(
         self,
         *,
-        api_key: str,
-        model_id: str = "gemini-helium",
+        api_key: str = "",
+        api_keys: list[str] | tuple[str, ...] | None = None,
+        model_id: str = "gemini-2.5-flash",
+        fallback_model_id: str = "gemini-2.5-flash-lite",
         timeout_sec: float = 90.0,
         proxy_url: str = "",
         sdk_attempts: int = 1,
+        key_cooldown_sec: float = 60.0,
+        auth_cooldown_sec: float = 600.0,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self.api_key = api_key
+        raw_keys: list[str] = []
+        seen: set[str] = set()
+        sources = list(api_keys) if api_keys else ([api_key] if api_key else [])
+        for entry in sources:
+            for part in (entry or "").split(","):
+                stripped = part.strip().strip('"').strip("'").strip()
+                if stripped and stripped not in seen:
+                    seen.add(stripped)
+                    raw_keys.append(stripped)
+        self._keys: tuple[str, ...] = tuple(raw_keys)
+        for i, key in enumerate(self._keys):
+            if any(ch.isspace() for ch in key) or not key.startswith(("AIza", "AQ.")):
+                logger.warning(
+                    "gemini[key#%d] has unexpected key format (len=%d); expected AIza... or AQ....",
+                    i + 1,
+                    len(key),
+                )
+        self.api_key = self._keys[0] if self._keys else ""
         self.model_id = model_id
+        self.fallback_model_id = (fallback_model_id or "").strip()
         self.timeout_sec = timeout_sec
         self.proxy_url = proxy_url
         # Disable google-genai's hidden 5-attempt / 60s exponential backoff; LLMRouter owns retries.
         self.sdk_attempts = max(1, sdk_attempts)
-        self._client = None
+        self.key_cooldown_sec = max(0.0, key_cooldown_sec)
+        self.auth_cooldown_sec = max(0.0, auth_cooldown_sec)
+        self._clock = clock
+        self._clients: dict[int, Any] = {}
+        self._cursor = 0
+        self._cooldowns: dict[tuple[int, str], float] = {}
+        self._dead_keys: dict[int, float] = {}
 
-    def _get_client(self):
-        if self._client is None:
+    def _get_client(self, key_index: int = 0):
+        if key_index not in self._clients:
             from google import genai
 
             http_options: dict = {
@@ -113,17 +147,45 @@ class GeminiProvider:
             }
             if self.proxy_url:
                 http_options["async_client_args"] = {"proxy": self.proxy_url}
-            self._client = genai.Client(api_key=self.api_key, http_options=http_options)
-        return self._client
+            self._clients[key_index] = genai.Client(
+                api_key=self._keys[key_index], http_options=http_options
+            )
+        return self._clients[key_index]
 
-    async def generate_json(
-        self, system_prompt: str, user_prompt: str, schema: type[T]
+    def _is_key_available(self, key_index: int, model: str) -> bool:
+        now = self._clock()
+        dead_until = self._dead_keys.get(key_index, 0.0)
+        if dead_until > 0.0:
+            if now < dead_until:
+                return False
+            self._dead_keys.pop(key_index, None)
+        cd_until = self._cooldowns.get((key_index, model), 0.0)
+        if cd_until > 0.0:
+            if now < cd_until:
+                return False
+            self._cooldowns.pop((key_index, model), None)
+        return True
+
+    def _model_candidates(self) -> list[str]:
+        models = [self.model_id]
+        if self.fallback_model_id and self.fallback_model_id != self.model_id:
+            models.append(self.fallback_model_id)
+        return models
+
+    async def _call_one(
+        self,
+        key_index: int,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        schema: type[T],
     ) -> tuple[T, LLMUsage]:
+        label = f"gemini[key#{key_index + 1}]"
         t0 = time.monotonic()
-        client = self._get_client()
+        client = self._get_client(key_index)
         try:
             interaction = await client.aio.interactions.create(
-                model=self.model_id,
+                model=model,
                 system_instruction=system_prompt,
                 input=user_prompt,
                 store=False,
@@ -134,25 +196,75 @@ class GeminiProvider:
             msg = str(exc)
             low = msg.lower()
             if status_code == 429 or "429" in msg or "resource_exhausted" in low or "rate limit" in low:
-                raise LLMRateLimitError("Gemini rate limited (429)") from exc
+                raise LLMRateLimitError(f"{label} rate limited (429)") from exc
             if status_code is not None:
                 raise LLMProviderError(
-                    f"Gemini request failed (HTTP {status_code}: {type(exc).__name__})",
+                    f"{label} request failed (HTTP {status_code}: {type(exc).__name__})",
                     status_code=status_code,
                 ) from exc
-            raise LLMProviderError(f"Gemini request failed: {type(exc).__name__}") from exc
+            raise LLMProviderError(f"{label} request failed: {type(exc).__name__}") from exc
 
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         text = interaction.output_text or ""
         try:
             parsed = schema.model_validate_json(_extract_json_text(text))
         except Exception as exc:
-            raise LLMProviderError(f"Gemini invalid JSON output: {exc}") from exc
+            raise LLMProviderError(f"{label} invalid JSON output: {exc}") from exc
 
         usage_obj = getattr(interaction, "usage", None)
         in_tok = int(getattr(usage_obj, "total_input_tokens", 0) or 0) if usage_obj else 0
         out_tok = int(getattr(usage_obj, "total_output_tokens", 0) or 0) if usage_obj else 0
-        return parsed, LLMUsage(input_tokens=in_tok, output_tokens=out_tok, latency_ms=elapsed_ms)
+        return parsed, LLMUsage(
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            latency_ms=elapsed_ms,
+            model_id=model,
+        )
+
+    async def generate_json(
+        self, system_prompt: str, user_prompt: str, schema: type[T]
+    ) -> tuple[T, LLMUsage]:
+        if not self._keys:
+            raise LLMProviderError("Gemini API key missing", status_code=401)
+
+        n_keys = len(self._keys)
+        last_err: Exception | None = None
+        saw_rate_limit = False
+
+        for model in self._model_candidates():
+            start = self._cursor
+            for offset in range(n_keys):
+                idx = (start + offset) % n_keys
+                if not self._is_key_available(idx, model):
+                    continue
+                self._cursor = (idx + 1) % n_keys
+                label = f"gemini[key#{idx + 1}]"
+                logger.debug("LLM attempt %s model=%s", label, model)
+                try:
+                    return await self._call_one(idx, model, system_prompt, user_prompt, schema)
+                except LLMRateLimitError as exc:
+                    saw_rate_limit = True
+                    last_err = exc
+                    if self.key_cooldown_sec > 0:
+                        self._cooldowns[(idx, model)] = self._clock() + self.key_cooldown_sec
+                    logger.warning(
+                        "%s model=%s hit 429; rotating (cooldown=%.0fs)",
+                        label,
+                        model,
+                        self.key_cooldown_sec,
+                    )
+                except LLMProviderError as exc:
+                    last_err = exc
+                    if exc.status_code in (401, 403):
+                        if self.auth_cooldown_sec > 0:
+                            self._dead_keys[idx] = self._clock() + self.auth_cooldown_sec
+                        logger.warning("%s auth error (HTTP %s); rotating", label, exc.status_code)
+                    else:
+                        logger.warning("%s model=%s failed (%s); rotating", label, model, exc)
+
+        if saw_rate_limit or last_err is None:
+            raise LLMRateLimitError("All Gemini keys/models rate limited (429)") from last_err
+        raise last_err
 
 
 class OpenAICompatibleProvider:

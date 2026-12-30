@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 
 from lectra.asr.base import STTAdapter, TranscriptResult, TranscriptSegment
 from lectra.cache.content_cache import SingleflightRegistry
-from lectra.db.repository import Repository, compute_l2_cache_key
+from lectra.db.repository import Repository, compute_l2_cache_key, compute_sha256_text
 from lectra.export.formatter import artifact_to_markdown
 from lectra.ingestion.models import IngestionError, ResolvedMedia
 from lectra.llm.prompts import PROMPT_VERSION
@@ -200,7 +200,38 @@ class LecturePipeline:
                 if timings is not None:
                     timings.download_s = time.monotonic() - t_dl
 
+                # Subtitle-first fast path: bypass FFmpeg normalization & Whisper ASR completely.
+                if media.pre_extracted_transcript is not None:
+                    sub_tr = media.pre_extracted_transcript
+                    if timings is not None:
+                        timings.backend = sub_tr.asr_backend
+                    scope_owner = None if item.is_public_url else item.user_id
+                    pseudo_sha = compute_sha256_text(
+                        f"subs|{item.canonical_url_hash or item.job_id}|{sub_tr.text}"
+                    )
+                    segments_json = json.dumps(
+                        [s.model_dump() for s in sub_tr.segments], ensure_ascii=False
+                    )
+                    transcript_id = await self.repo.save_transcript(
+                        audio_sha256=pseudo_sha,
+                        scope_owner_id=scope_owner,
+                        canonical_url_hash=item.canonical_url_hash if item.is_public_url else None,
+                        source_domain=media.source_domain,
+                        title=item.title_hint or media.title,
+                        duration_sec=sub_tr.duration_sec or (media.duration_sec or 0.0),
+                        detected_lang=sub_tr.detected_lang,
+                        lang_confidence=sub_tr.lang_confidence,
+                        asr_backend=sub_tr.asr_backend,
+                        asr_model=sub_tr.asr_model,
+                        plain_text=sub_tr.text,
+                        segments_json=segments_json,
+                        word_count=sub_tr.word_count,
+                        processing_ms=sub_tr.processing_ms,
+                    )
+                    return transcript_id, False
+
                 raw_path = media.local_path
+                assert raw_path is not None
 
                 await self.repo.update_job_state(item.job_id, "NORMALIZING")
                 await self._emit(on_status, "NORMALIZING", 25.0)

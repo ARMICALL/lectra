@@ -34,6 +34,9 @@ def _make_cb(user_id: int, data: str) -> MagicMock:
     cb.from_user.id = user_id
     cb.answer = AsyncMock()
     msg = MagicMock(spec=Message)
+    msg.message_id = 88
+    msg.chat = MagicMock()
+    msg.chat.id = user_id
     status_msg = MagicMock(spec=Message)
     status_msg.delete = AsyncMock()
     msg.answer = AsyncMock(return_value=status_msg)

@@ -13,8 +13,15 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import CallbackQuery, Message
 
 from lectra.asr.base import TranscriptResult, TranscriptSegment
+from lectra.bot.chat_cleaner import (
+    ARTIFACT_ROLES,
+    clear_by_role,
+    track_message,
+)
 from lectra.bot.keyboards import (
+    append_close_button,
     build_chat_exit_keyboard,
+    build_close_keyboard,
     build_flashcard_keyboard,
     build_study_back_keyboard,
     parse_flashcard_callback,
@@ -266,33 +273,35 @@ async def handle_study_callback(
     await _safe_answer(callback)
     transcript_id = int(t_row["id"])
     chat_id = callback.message.chat.id
+    if isinstance(getattr(callback.message, "message_id", None), int):
+        await track_message(repo, user_id, chat_id, callback.message.message_id, "panel")
 
     if route.action == "chat":
         title = safe_job_title(t_row.get("title"), job.get("source_label"), job_id, max_len=80)
         study_sessions.start_session(user_id, job_id, transcript_id, title)
-        await callback.message.answer(
+        await _edit_panel_or_answer(
+            callback.message,
             render_study_chat_intro(title),
-            parse_mode="HTML",
-            reply_markup=build_chat_exit_keyboard(),
+            build_chat_exit_keyboard(),
         )
         return
 
     if route.action == "quiz":
         await _handle_quiz(
-            bot, callback.message, chat_id, job_id, transcript_id, t_row, repo, llm_router
+            bot, callback.message, chat_id, user_id, job_id, transcript_id, t_row, repo, llm_router
         )
         return
 
     if route.action == "cheat":
         await _handle_cheat_sheet(
-            callback.message, job_id, transcript_id, t_row, repo, llm_router
+            callback.message, chat_id, user_id, job_id, transcript_id, t_row, repo, llm_router, bot=bot
         )
         return
 
     if route.action == "spoiler":
         title = safe_job_title(t_row.get("title"), job.get("source_label"), job_id, max_len=80)
         await _handle_spoiler_review(
-            callback.message, job_id, transcript_id, title, t_row, repo, llm_router
+            callback.message, chat_id, user_id, job_id, transcript_id, title, t_row, repo, llm_router, bot=bot
         )
 
 
@@ -345,14 +354,32 @@ async def _load_or_generate_flashcards(
     return deck
 
 
+async def _edit_panel_or_answer(msg: Message, text: str, reply_markup) -> None:
+    try:
+        await msg.edit_text(
+            text,
+            parse_mode="HTML",
+            reply_markup=reply_markup,
+            disable_web_page_preview=True,
+        )
+    except TelegramBadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            return
+        await msg.answer(text, parse_mode="HTML", reply_markup=reply_markup)
+
+
 async def _handle_spoiler_review(
     msg: Message,
+    chat_id: int,
+    user_id: int,
     job_id: int,
     transcript_id: int,
     title: str,
     t_row: dict,
     repo: Repository,
     llm_router: LLMRouter,
+    *,
+    bot: Bot | None = None,
 ) -> None:
     pairs: list[tuple[str, str]] = []
     # 1) Prefer already-cached flashcards (zero extra LLM call).
@@ -389,14 +416,23 @@ async def _handle_spoiler_review(
             return
         pairs = [(c.front, c.back) for c in deck.cards if c.front.strip() and c.back.strip()]
 
+    mode = await repo.get_clean_chat_mode(user_id)
+    if bot is not None and mode == "smart":
+        await clear_by_role(bot, repo, user_id, chat_id, ARTIFACT_ROLES)
+
     chunks = format_spoiler_review_chunks(title, pairs, max_utf16=4000)
-    kb = build_study_back_keyboard(job_id, page=0)
+    last_kb = append_close_button(build_study_back_keyboard(job_id, page=0))
+    close_kb = build_close_keyboard()
     for idx, chunk in enumerate(chunks):
-        await msg.answer(
+        sent = await msg.answer(
             chunk,
             parse_mode="HTML",
-            reply_markup=kb if idx == len(chunks) - 1 else None,
+            reply_markup=last_kb if idx == len(chunks) - 1 else close_kb,
         )
+        if sent is not None and isinstance(getattr(sent, "message_id", None), int):
+            await track_message(
+                repo, user_id, chat_id, sent.message_id, "artifact", mode=mode, apply_auto_timer=True
+            )
 
 
 def _next_unknown_index(current: int, total: int, known: set[int]) -> int | None:
@@ -477,7 +513,11 @@ async def handle_flashcard_callback(
         kb = build_flashcard_keyboard(
             route.job_id, idx, total, revealed=False, is_known=idx in known
         )
-        await callback.message.answer(text, parse_mode="HTML", reply_markup=kb)
+        await _edit_flashcard_message(callback.message, text, kb)
+        if isinstance(getattr(callback.message, "message_id", None), int):
+            await track_message(
+                repo, user_id, callback.message.chat.id, callback.message.message_id, "panel"
+            )
         return
 
     # Load deck for in-place navigation / reveal / mastery updates
@@ -563,6 +603,7 @@ async def _handle_quiz(
     bot: Bot,
     msg: Message,
     chat_id: int,
+    user_id: int,
     job_id: int,
     transcript_id: int,
     t_row: dict,
@@ -596,10 +637,20 @@ async def _handle_quiz(
         with contextlib.suppress(TelegramBadRequest):
             await status_msg.delete()
 
-    await msg.answer(STUDY_QUIZ_HEADER, parse_mode="HTML")
+    mode = await repo.get_clean_chat_mode(user_id)
+    if mode == "smart":
+        await clear_by_role(bot, repo, user_id, chat_id, ARTIFACT_ROLES)
+
+    header_msg = await msg.answer(
+        STUDY_QUIZ_HEADER, parse_mode="HTML", reply_markup=build_close_keyboard()
+    )
+    if header_msg is not None and isinstance(getattr(header_msg, "message_id", None), int):
+        await track_message(
+            repo, user_id, chat_id, header_msg.message_id, "artifact", mode=mode, apply_auto_timer=True
+        )
     for idx, q in enumerate(quiz.questions):
         try:
-            await bot.send_poll(
+            poll_msg = await bot.send_poll(
                 chat_id=chat_id,
                 question=q.question,
                 options=q.options,
@@ -608,25 +659,41 @@ async def _handle_quiz(
                 explanation=q.explanation or None,
                 is_anonymous=False,
             )
+            if poll_msg is not None and isinstance(getattr(poll_msg, "message_id", None), int):
+                await track_message(
+                    repo,
+                    user_id,
+                    chat_id,
+                    poll_msg.message_id,
+                    "artifact",
+                    mode=mode,
+                    apply_auto_timer=True,
+                )
         except TelegramAPIError as exc:
             logger.warning("send_poll failed for job %s q=%d: %s", job_id, idx, exc)
         if idx + 1 < len(quiz.questions):
             await asyncio.sleep(0.25)
 
-    await msg.answer(
+    done_msg = await msg.answer(
         STUDY_QUIZ_DONE,
         parse_mode="HTML",
         reply_markup=build_study_back_keyboard(job_id, page=0),
     )
+    if done_msg is not None and isinstance(getattr(done_msg, "message_id", None), int):
+        await track_message(repo, user_id, chat_id, done_msg.message_id, "panel")
 
 
 async def _handle_cheat_sheet(
     msg: Message,
+    chat_id: int,
+    user_id: int,
     job_id: int,
     transcript_id: int,
     t_row: dict,
     repo: Repository,
     llm_router: LLMRouter,
+    *,
+    bot: Bot | None = None,
 ) -> None:
     cached = await repo.get_study_artifact(transcript_id, "cheat_sheet")
     cheat: CheatSheetOutput | None = None
@@ -658,12 +725,25 @@ async def _handle_cheat_sheet(
     rendered = format_cheat_sheet_html(cheat.model_dump())
     chunks = split_html_message(rendered, max_utf16=4000)
     kb = build_study_back_keyboard(job_id, page=0)
+    if len(chunks) == 1:
+        await _edit_panel_or_answer(msg, chunks[0], kb)
+        if isinstance(getattr(msg, "message_id", None), int):
+            await track_message(repo, user_id, chat_id, msg.message_id, "panel")
+        return
+
+    mode = await repo.get_clean_chat_mode(user_id)
+    if bot is not None and mode == "smart":
+        await clear_by_role(bot, repo, user_id, chat_id, ARTIFACT_ROLES)
+    close_kb = build_close_keyboard()
     for idx, chunk in enumerate(chunks):
-        await msg.answer(
-            chunk,
-            parse_mode="HTML",
-            reply_markup=kb if idx == len(chunks) - 1 else None,
-        )
+        if idx == 0:
+            await _edit_panel_or_answer(msg, chunk, kb)
+            continue
+        sent = await msg.answer(chunk, parse_mode="HTML", reply_markup=close_kb)
+        if sent is not None and isinstance(getattr(sent, "message_id", None), int):
+            await track_message(
+                repo, user_id, chat_id, sent.message_id, "artifact", mode=mode, apply_auto_timer=True
+            )
 
 
 @router.message(
@@ -726,10 +806,17 @@ async def handle_study_question(
     chunks = split_html_message(rendered, max_utf16=4000)
     with contextlib.suppress(TelegramBadRequest):
         await status_msg.delete()
-    kb = build_chat_exit_keyboard()
+    chat_id = message.chat.id if hasattr(message, "chat") and message.chat is not None else user_id
+    mode = await repo.get_clean_chat_mode(user_id)
+    last_kb = append_close_button(build_chat_exit_keyboard())
+    close_kb = build_close_keyboard()
     for idx, chunk in enumerate(chunks):
-        await message.answer(
+        sent = await message.answer(
             chunk,
             parse_mode="HTML",
-            reply_markup=kb if idx == len(chunks) - 1 else None,
+            reply_markup=last_kb if idx == len(chunks) - 1 else close_kb,
         )
+        if sent is not None and isinstance(getattr(sent, "message_id", None), int):
+            await track_message(
+                repo, user_id, chat_id, sent.message_id, "qa", mode=mode, apply_auto_timer=True
+            )

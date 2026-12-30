@@ -105,9 +105,10 @@ def format_error_fa(error_code: str | None) -> str:
 
 MENU_HOME_TEXT = (
     f"{RLM}🏠 <b>منوی اصلی Lectra</b>\n\n"
-    f"{RLM}دستیار هوشمند تبدیل کلاس‌ها و ویدئوهای آموزشی به متن، ترجمه فارسی و جزوه امتحانی 🎓\n\n"
-    f"{RLM}از دکمه‌های زیر استفاده کنید یا همین‌جا مستقیماً <b>لینک</b> (BBB، آپارات، رسانه مستقیم) "
-    f"یا <b>فایل صوتی/ویدئویی</b> خود را بفرستید."
+    f"{RLM}دستیار هوشمند تبدیل کلاس‌ها و ویدئوهای آموزشی به متن، ترجمه فارسی و جزوه تحلیلی 🎓\n\n"
+    f"{RLM}از دکمه‌های زیر استفاده کنید یا مستقیماً <b>لینک</b> (BBB، آپارات، رسانه مستقیم) "
+    f"یا <b>فایل صوتی/ویدئویی</b> بفرستید.\n"
+    f"{RLM}📚 <i>تمام جزوه‌ها همیشه در «تاریخچه جزوه‌ها» محفوظ می‌مانند.</i>"
 )
 
 MENU_NEW_TEXT = (
@@ -517,3 +518,29 @@ def format_search_results_html(query: str, results: list[dict[str, Any]]) -> str
         if safe_snip:
             lines.append(f"{RLM}    … {safe_snip} …")
     return "\n".join(lines)
+
+
+# --- Clean Chat / Single-Message Hub Copy ---
+
+CLEAN_CHAT_MODE_LABELS: dict[str, str] = {
+    "smart": "خودکار هوشمند",
+    "auto_1m": "حذف بعد از ۱ دقیقه",
+    "auto_5m": "حذف بعد از ۵ دقیقه",
+    "manual": "دستی",
+}
+CHAT_CLEANED_TOAST = "🧹 چت پاک‌سازی شد (جزوه‌ها در تاریخچه محفوظ‌اند)"
+CHAT_MODE_UPDATED_TOAST = "✅ حالت چت خلوت ذخیره شد"
+CHAT_CLOSE_DENIED = "دسترسی مجاز نیست."
+SAVED_IN_HISTORY_HINT = "📚 در «تاریخچه جزوه‌ها» ذخیره شده است."
+
+
+def render_chat_settings_text(current_mode: str) -> str:
+    label = html.escape(CLEAN_CHAT_MODE_LABELS.get(current_mode, "خودکار هوشمند"), quote=True)
+    return (
+        f"{RLM}⚙️ <b>تنظیمات — حالت چت خلوت</b>\n\n"
+        f"{RLM}حالت فعلی: <b>{label}</b>\n\n"
+        f"{RLM}• <b>خودکار هوشمند:</b> با باز کردن جزوه جدید یا ارسال فایل بعدی، خروجی‌های موقت قبلی پاک می‌شوند.\n"
+        f"{RLM}• <b>حذف بعد از ۱ / ۵ دقیقه:</b> فایل‌های PDF/Word، مرور سریع و پاسخ‌ها پس از زمان تعیین‌شده خودکار از چت حذف می‌شوند.\n"
+        f"{RLM}• <b>دستی:</b> پیام‌ها فقط با دکمه «✖️ بستن از چت» یا «🧹 پاک‌سازی چت» حذف می‌شوند.\n\n"
+        f"{RLM}📚 <i>هیچ‌کدام از این حالت‌ها جزوه‌های ذخیره‌شده در تاریخچه را حذف نمی‌کنند.</i>"
+    )

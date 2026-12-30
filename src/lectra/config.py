@@ -9,6 +9,16 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def _parse_key_csv(raw: str) -> list[str]:
+    """Splits comma-separated API keys, stripping whitespace and surrounding quotes."""
+    out: list[str] = []
+    for part in (raw or "").split(","):
+        cleaned = part.strip().strip('"').strip("'").strip()
+        if cleaned:
+            out.append(cleaned)
+    return out
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
@@ -63,7 +73,7 @@ class Settings(BaseSettings):
     ytdlp_concurrent_fragments: int = Field(default=6, ge=1, le=16)
 
     # LLM Router
-    llm_provider_order: str = "gemini,avalai,freemodel,groq,openrouter,ollama"
+    llm_provider_order: str = "freemodel,gemini,groq,openrouter,avalai"
     llm_timeout_sec: float = 90.0
     llm_max_concurrency: int = Field(default=3, ge=1, le=8)
     llm_chunk_target_tokens: int = 16000
@@ -71,8 +81,10 @@ class Settings(BaseSettings):
     llm_chunk_overlap_tokens: int = 250
     llm_rate_limit_cooldown_sec: float = 60.0
     llm_groq_pacing_sec: float = 0.6
+    gemini_api_keys: str = ""
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-helium"
+    gemini_model: str = "gemini-2.5-flash"
+    gemini_fallback_model: str = "gemini-2.5-flash-lite"
     avalai_api_key: str = ""
     avalai_base_url: str = "https://api.avalai.ir/v1"
     avalai_model: str = "gpt-5.4-mini"
@@ -84,6 +96,8 @@ class Settings(BaseSettings):
     freemodel_in_api_key: str = ""
     freemodel_base_url: str = "https://freemodel.in/v1"
     freemodel_model: str = "deepseek-v4.1-flash-1017"
+    freemodel_chunk_target_tokens: int = 5500
+    freemodel_timeout_sec: float = 180.0
     ollama_base_url: str = ""
     ollama_model: str = "qwen2.5:7b"
 
@@ -120,6 +134,18 @@ class Settings(BaseSettings):
     @property
     def outbound_proxy_domain_tuple(self) -> tuple[str, ...]:
         return tuple(d.strip().lower() for d in self.outbound_proxy_domains.split(",") if d.strip())
+
+    @property
+    def gemini_api_key_list(self) -> list[str]:
+        """Parses comma-separated keys from GEMINI_API_KEYS and GEMINI_API_KEY (deduped)."""
+        parsed: list[str] = []
+        seen: set[str] = set()
+        for source in (self.gemini_api_keys, self.gemini_api_key):
+            for key in _parse_key_csv(source):
+                if key not in seen:
+                    seen.add(key)
+                    parsed.append(key)
+        return parsed
 
     @property
     def llm_provider_order_list(self) -> list[str]:

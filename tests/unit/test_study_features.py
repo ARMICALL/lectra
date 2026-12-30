@@ -49,8 +49,10 @@ def _make_callback(user_id: int, data: str, chat_id: int = 999) -> MagicMock:
     cb.from_user.id = user_id
     cb.answer = AsyncMock()
     msg = MagicMock(spec=Message)
+    msg.message_id = 77
     msg.chat = MagicMock()
     msg.chat.id = chat_id
+    msg.edit_text = AsyncMock()
     msg.answer = AsyncMock()
     status_msg = MagicMock(spec=Message)
     status_msg.edit_text = AsyncMock()
@@ -493,10 +495,10 @@ async def test_in_chat_flashcard_deck_navigation_reveal_and_per_user_progress(tm
         router = LLMRouter([MockLLMProvider()])
         progress = FlashcardProgressStore()
 
-        # Open card 1/2 (front only)
+        # Open card 1/2 (front only, edited in place inside the single panel)
         cb_open = _make_callback(1, f"fc:open:{j1}", chat_id=1)
         await handle_flashcard_callback(cb_open, repo, router, progress)
-        open_txt = cb_open.message.answer.await_args.args[0]
+        open_txt = cb_open.message.edit_text.await_args.args[0]
         assert "1 / 2" in open_txt
         assert "BFS چیست؟" in open_txt
         assert "جستجوی سطح‌اول" not in open_txt

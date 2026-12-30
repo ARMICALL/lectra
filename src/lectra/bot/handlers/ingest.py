@@ -9,6 +9,7 @@ import re
 from aiogram import Bot, F, Router
 from aiogram.types import Message
 
+from lectra.bot.chat_cleaner import ARTIFACT_ROLES, clear_by_role, replace_panel, track_message
 from lectra.bot.keyboards import build_cancel_keyboard, build_result_keyboard
 from lectra.bot.menu_keyboards import build_back_home_keyboard
 from lectra.bot.messages_fa import format_error_fa, render_progress_text
@@ -102,12 +103,14 @@ async def _deliver_cloned_cache_hit(
     source_label: str,
     existing_job_id: int | None = None,
     webapp_url: str = "",
+    bot: Bot | None = None,
 ) -> None:
     assert message.from_user is not None
+    uid = int(message.from_user.id)
     hit_count = await repo.record_content_cache_hit(cache_key, version)
     logger.info("content_cache HIT key=%s hit_count=%d", key_prefix(cache_key), hit_count)
     job_id, _tid, kp_json, has_llm = await repo.clone_from_content_cache(
-        user_id=message.from_user.id,
+        user_id=uid,
         chat_id=message.chat.id,
         source_type=source_type,
         source_domain=source_domain,
@@ -120,15 +123,25 @@ async def _deliver_cloned_cache_hit(
     kb = build_result_keyboard(job_id, lang, has_llm, webapp_url=webapp_url)
     if has_llm and kp_json is not None:
         html_out = format_html_summary(
-            kp_json, detected_lang=lang, duration_sec=dur, cache_hit_level=2
+            kp_json, detected_lang=lang, duration_sec=dur, cache_hit_level=2, compact=True
         )
-        await message.answer(html_out, parse_mode="HTML", reply_markup=kb)
     else:
-        await message.answer(
-            f"{RLM}⏱ مدت: {format_duration_fa(dur)} · از حافظه\n{format_error_fa('LLM_UNAVAILABLE')}",
-            parse_mode="HTML",
-            reply_markup=kb,
+        html_out = f"{RLM}⏱ مدت: {format_duration_fa(dur)} · از حافظه\n{format_error_fa('LLM_UNAVAILABLE')}"
+
+    if bot is not None:
+        mode = await repo.get_clean_chat_mode(uid)
+        await replace_panel(
+            bot,
+            repo,
+            uid,
+            message.chat.id,
+            html_out,
+            kb,
+            clear_status=True,
+            clear_ephemeral=(mode == "smart"),
         )
+    else:
+        await message.answer(html_out, parse_mode="HTML", reply_markup=kb)
 
 
 async def _check_pre_quota_gates(
@@ -167,6 +180,7 @@ async def _try_cache_or_singleflight(
     source_label: str,
     settings: Settings | None,
     singleflight: SingleflightRegistry | None,
+    bot: Bot | None = None,
 ) -> tuple[bool, asyncio.Future[bool] | None]:
     """Returns (handled, leader_future). Handled=True means response already delivered/cancelled."""
     assert message.from_user is not None
@@ -194,6 +208,7 @@ async def _try_cache_or_singleflight(
             source_domain=source_domain,
             source_label=source_label,
             webapp_url=webapp_url,
+            bot=bot,
         )
         return True, None
 
@@ -222,6 +237,7 @@ async def _try_cache_or_singleflight(
         reply_markup=build_cancel_keyboard(wait_job_id),
     )
     await repo.set_progress_message_id(wait_job_id, progress_msg.message_id)
+    await track_message(repo, message.from_user.id, message.chat.id, progress_msg.message_id, "status")
 
     populated = await singleflight.wait_cancellable(
         fut, is_cancelled=lambda: job_queue.is_cancelled(wait_job_id)
@@ -242,6 +258,7 @@ async def _try_cache_or_singleflight(
                 source_label=source_label,
                 existing_job_id=wait_job_id,
                 webapp_url=webapp_url,
+                bot=bot,
             )
             return True, None
 
@@ -289,6 +306,7 @@ async def handle_upload(
         source_label=display_name,
         settings=settings,
         singleflight=singleflight,
+        bot=bot,
     )
     if handled:
         return
@@ -299,6 +317,11 @@ async def handle_upload(
                 (cache_key, settings.content_cache_version), sf_fut, populated=False
             )
         return
+
+    mode = await repo.get_clean_chat_mode(message.from_user.id)
+    if mode == "smart":
+        await clear_by_role(bot, repo, message.from_user.id, message.chat.id, ARTIFACT_ROLES)
+    await clear_by_role(bot, repo, message.from_user.id, message.chat.id, ("status",))
 
     job_id = await repo.create_job(
         user_id=message.from_user.id,
@@ -316,6 +339,7 @@ async def handle_upload(
         reply_markup=build_cancel_keyboard(job_id),
     )
     await repo.set_progress_message_id(job_id, progress_msg.message_id)
+    await track_message(repo, message.from_user.id, message.chat.id, progress_msg.message_id, "status")
 
     async def _fetcher(job_dir):
         return await fetch_telegram_file(
@@ -359,6 +383,7 @@ async def handle_text_url(
     cooldown: UserCooldownLimiter,
     settings: Settings | None = None,
     singleflight: SingleflightRegistry | None = None,
+    bot: Bot | None = None,
 ) -> None:
     if message.from_user is None:
         return
@@ -390,6 +415,7 @@ async def handle_text_url(
         source_label=safe_label,
         settings=settings,
         singleflight=singleflight,
+        bot=bot,
     )
     if handled:
         return
@@ -399,6 +425,12 @@ async def handle_text_url(
         if sf_fut is not None and singleflight is not None and cache_key is not None:
             await singleflight.resolve((cache_key, version), sf_fut, populated=False)
         return
+
+    if bot is not None:
+        mode = await repo.get_clean_chat_mode(message.from_user.id)
+        if mode == "smart":
+            await clear_by_role(bot, repo, message.from_user.id, message.chat.id, ARTIFACT_ROLES)
+        await clear_by_role(bot, repo, message.from_user.id, message.chat.id, ("status",))
 
     _canon, url_hash = canonicalize_url(parsed.raw)
     is_public = bypass_reason is None
@@ -417,6 +449,7 @@ async def handle_text_url(
         reply_markup=build_cancel_keyboard(job_id),
     )
     await repo.set_progress_message_id(job_id, progress_msg.message_id)
+    await track_message(repo, message.from_user.id, message.chat.id, progress_msg.message_id, "status")
 
     item = PipelineJobInput(
         job_id=job_id,

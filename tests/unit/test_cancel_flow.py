@@ -27,6 +27,9 @@ def _make_callback(user_id: int, data: str) -> MagicMock:
     cb.from_user.id = user_id
     cb.answer = AsyncMock()
     msg = MagicMock(spec=Message)
+    msg.message_id = 55
+    msg.chat = MagicMock()
+    msg.chat.id = user_id
     msg.edit_text = AsyncMock()
     msg.delete = AsyncMock()
     msg.answer = AsyncMock()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 
 from aiogram import Bot, Dispatcher
@@ -16,6 +17,7 @@ from lectra.asr.faster_whisper_adapter import FasterWhisperAdapter
 from lectra.asr.groq_whisper_adapter import AutoFallbackSTTAdapter, GroqWhisperAdapter
 from lectra.asr.tinyasr_adapter import TinyASRAdapter
 from lectra.bot import export_handlers, menu_handlers, search_handlers, study_handlers
+from lectra.bot.chat_cleaner import clear_by_role, replace_panel, start_sweeper
 from lectra.bot.handlers import artifacts, ingest, start
 from lectra.bot.keyboards import build_result_keyboard
 from lectra.bot.messages_fa import format_error_fa
@@ -155,6 +157,7 @@ async def run() -> None:
         providers,
         chunk_target_tokens=settings.llm_chunk_target_tokens,
         fallback_chunk_target_tokens=settings.llm_fallback_chunk_target_tokens,
+        freemodel_chunk_target_tokens=settings.freemodel_chunk_target_tokens,
         chunk_overlap_tokens=settings.llm_chunk_overlap_tokens,
         max_concurrency=settings.llm_max_concurrency,
         cooldown_sec=settings.llm_rate_limit_cooldown_sec,
@@ -216,6 +219,7 @@ async def run() -> None:
         if job_queue.is_cancelled(item.job_id) or result.state == "CANCELLED":
             return
         if result.state == "FAILED":
+            await clear_by_role(bot, repo, item.user_id, item.chat_id, ("status",))
             await bot.send_message(
                 chat_id=item.chat_id,
                 text=format_error_fa(result.error_code),
@@ -231,27 +235,29 @@ async def run() -> None:
             result.has_llm_artifacts,
             webapp_url=settings.safe_webapp_url,
         )
+        mode = await repo.get_clean_chat_mode(item.user_id)
         if result.has_llm_artifacts and result.key_points_json is not None:
             msg_html = format_html_summary(
                 result.key_points_json,
                 detected_lang=result.detected_lang or "fa",
                 duration_sec=result.duration_sec,
                 cache_hit_level=result.cache_hit_level,
-            )
-            await bot.send_message(
-                chat_id=item.chat_id,
-                text=msg_html,
-                parse_mode="HTML",
-                reply_markup=kb,
+                compact=True,
             )
         else:
             dur = format_duration_fa(result.duration_sec)
-            await bot.send_message(
-                chat_id=item.chat_id,
-                text=f"{RLM}⏱ مدت: {dur}\n{format_error_fa('LLM_UNAVAILABLE')}",
-                parse_mode="HTML",
-                reply_markup=kb,
-            )
+            msg_html = f"{RLM}⏱ مدت: {dur}\n{format_error_fa('LLM_UNAVAILABLE')}"
+
+        await replace_panel(
+            bot,
+            repo,
+            item.user_id,
+            item.chat_id,
+            msg_html,
+            kb,
+            clear_status=True,
+            clear_ephemeral=(mode == "smart"),
+        )
 
     job_queue = JobQueue(
         pipeline,
@@ -260,6 +266,7 @@ async def run() -> None:
         status_factory=_status_factory,
     )
     job_queue.start()
+    sweeper_task = start_sweeper(bot, repo)
 
     cooldown = UserCooldownLimiter(cooldown_sec=settings.user_cooldown_sec)
     qa_cooldown = UserCooldownLimiter(cooldown_sec=5.0)
@@ -296,6 +303,9 @@ async def run() -> None:
             singleflight=singleflight,
         )
     finally:
+        sweeper_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await sweeper_task
         await job_queue.stop()
         await bot.session.close()
         await repo.close()

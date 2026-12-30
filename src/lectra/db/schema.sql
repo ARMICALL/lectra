@@ -12,6 +12,8 @@ CREATE TABLE IF NOT EXISTS users (
     weekly_used         INTEGER NOT NULL DEFAULT 0,
     quota_window_start  TEXT NOT NULL,
     is_banned           INTEGER NOT NULL DEFAULT 0 CHECK (is_banned IN (0, 1)),
+    clean_chat_mode     TEXT NOT NULL DEFAULT 'smart'
+                        CHECK (clean_chat_mode IN ('smart', 'auto_1m', 'auto_5m', 'manual')),
     created_at          TEXT NOT NULL,
     last_seen_at        TEXT NOT NULL
 );
@@ -140,3 +142,20 @@ CREATE TABLE IF NOT EXISTS content_cache (
 
 CREATE INDEX IF NOT EXISTS idx_content_cache_lookup
     ON content_cache(cache_key, pipeline_version);
+
+CREATE TABLE IF NOT EXISTS tracked_messages (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL,
+    chat_id     INTEGER NOT NULL,
+    message_id  INTEGER NOT NULL,
+    role        TEXT NOT NULL CHECK (role IN ('panel', 'status', 'artifact', 'qa', 'user_input')),
+    delete_at   TEXT,
+    created_at  TEXT NOT NULL,
+    UNIQUE(chat_id, message_id),
+    FOREIGN KEY (user_id) REFERENCES users(telegram_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_tracked_messages_user_role
+    ON tracked_messages(user_id, role);
+CREATE INDEX IF NOT EXISTS idx_tracked_messages_due
+    ON tracked_messages(delete_at) WHERE delete_at IS NOT NULL;

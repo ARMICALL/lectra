@@ -102,8 +102,8 @@ def test_avalai_custom_base_url_model_and_default_order():
         groq_api_key="q-key",
     )
     providers = build_providers_from_settings(settings)
-    assert [p.name for p in providers] == ["gemini", "avalai", "freemodel", "groq"]
-    av = providers[1]
+    assert [p.name for p in providers] == ["freemodel", "gemini", "groq", "avalai"]
+    av = providers[3]
     assert isinstance(av, OpenAICompatibleProvider)
     assert av.base_url == "https://custom.avalai.ir/v1"
     assert av.model_id == "gpt-5.4-mini-custom"

@@ -15,6 +15,15 @@ _STUDY_JOB_RE = re.compile(r"^study:(quiz|cheat|chat|spoiler):(\d{1,12})$")
 _EXPORT_RE = re.compile(r"^export:(docx):(\d{1,12})$")
 _FC_SIMPLE_RE = re.compile(r"^fc:(open|reset):(\d{1,12})$")
 _FC_CARD_RE = re.compile(r"^fc:(nav|show|hide|know):(\d{1,12}):(\d{1,3})$")
+_MSG_CLOSE_RE = re.compile(r"^msg:close(?::(\d{1,15}))?$")
+_CHAT_MODE_RE = re.compile(r"^chat:mode:(smart|auto_1m|auto_5m|manual)$")
+
+
+@dataclass(frozen=True)
+class ChatRoute:
+    action: str
+    mode: str | None = None
+    message_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -260,6 +269,42 @@ def parse_cancel_callback(data: str | None) -> int | None:
         return None
     m = _CANCEL_RE.match(data)
     return int(m.group(1)) if m else None
+
+
+def build_close_keyboard(message_id: int | None = None) -> InlineKeyboardMarkup:
+    cb = f"msg:close:{message_id}" if message_id is not None else "msg:close"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="✖️ بستن از چت", callback_data=_cb(cb))]]
+    )
+
+
+def append_close_button(
+    markup: InlineKeyboardMarkup | None,
+    *,
+    message_id: int | None = None,
+) -> InlineKeyboardMarkup:
+    cb = f"msg:close:{message_id}" if message_id is not None else "msg:close"
+    close_row = [InlineKeyboardButton(text="✖️ بستن از چت", callback_data=_cb(cb))]
+    if markup is None:
+        return InlineKeyboardMarkup(inline_keyboard=[close_row])
+    rows = [list(r) for r in markup.inline_keyboard]
+    rows.append(close_row)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def parse_chat_callback(data: str | None) -> ChatRoute | None:
+    if not data or len(data.encode("utf-8")) > 64:
+        return None
+    if data == "chat:clean":
+        return ChatRoute(action="clean")
+    if data == "chat:settings":
+        return ChatRoute(action="settings")
+    if m := _CHAT_MODE_RE.match(data):
+        return ChatRoute(action="mode", mode=m.group(1))
+    if m := _MSG_CLOSE_RE.match(data):
+        mid = int(m.group(1)) if m.group(1) else None
+        return ChatRoute(action="close", message_id=mid)
+    return None
 
 
 def parse_retry_llm_callback(data: str | None) -> int | None:

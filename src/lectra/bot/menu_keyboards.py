@@ -93,8 +93,29 @@ def build_main_menu_keyboard(webapp_url: str = "") -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="🔍 جستجو در جزوه‌ها", callback_data=_cb("menu:search")),
                 InlineKeyboardButton(text="ℹ️ درباره Lectra", callback_data=_cb("menu:about")),
             ],
+            [
+                InlineKeyboardButton(text="🧹 پاک‌سازی چت", callback_data=_cb("chat:clean")),
+                InlineKeyboardButton(text="⚙️ تنظیمات", callback_data=_cb("chat:settings")),
+            ],
         ]
     )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_chat_settings_keyboard(current_mode: str) -> InlineKeyboardMarkup:
+    options = (
+        ("smart", "خودکار هوشمند (پیش‌فرض)"),
+        ("auto_1m", "حذف بعد از ۱ دقیقه"),
+        ("auto_5m", "حذف بعد از ۵ دقیقه"),
+        ("manual", "دستی (فقط با دکمه بستن)"),
+    )
+    rows: list[list[InlineKeyboardButton]] = []
+    for mode_key, label in options:
+        prefix = "✅ " if mode_key == current_mode else "▫️ "
+        rows.append(
+            [InlineKeyboardButton(text=f"{prefix}{label}", callback_data=_cb(f"chat:mode:{mode_key}"))]
+        )
+    rows.append([InlineKeyboardButton(text="🔙 بازگشت", callback_data=_cb("menu:home"))])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

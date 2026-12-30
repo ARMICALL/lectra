@@ -77,13 +77,15 @@ def build_providers_from_settings(settings: Settings) -> list[LLMProvider]:
 
     providers: list[LLMProvider] = []
     for name in settings.llm_provider_order_list:
-        if name == "gemini" and settings.gemini_api_key:
+        if name == "gemini" and settings.gemini_api_key_list:
             providers.append(
                 GeminiProvider(
-                    api_key=settings.gemini_api_key,
+                    api_keys=settings.gemini_api_key_list,
                     model_id=settings.gemini_model,
+                    fallback_model_id=settings.gemini_fallback_model,
                     timeout_sec=settings.llm_timeout_sec,
                     proxy_url=_proxy_for("https://generativelanguage.googleapis.com"),
+                    key_cooldown_sec=settings.llm_rate_limit_cooldown_sec,
                 )
             )
         elif name == "groq" and settings.groq_api_key:
@@ -131,7 +133,7 @@ def build_providers_from_settings(settings: Settings) -> list[LLMProvider]:
                     base_url=base,
                     api_key=settings.freemodel_in_api_key.strip(),
                     model_id=settings.freemodel_model.strip(),
-                    timeout_sec=settings.llm_timeout_sec,
+                    timeout_sec=settings.freemodel_timeout_sec,
                     proxy_url=_proxy_for(base),
                 )
             )
@@ -182,6 +184,7 @@ class LLMRouter:
         base_delay_sec: float = 1.0,
         chunk_target_tokens: int = 16000,
         fallback_chunk_target_tokens: int = 2000,
+        freemodel_chunk_target_tokens: int = 5500,
         chunk_overlap_tokens: int = 250,
         max_concurrency: int = 3,
         cooldown_sec: float = 60.0,
@@ -193,6 +196,7 @@ class LLMRouter:
         self.base_delay_sec = base_delay_sec
         self.chunk_target_tokens = chunk_target_tokens
         self.fallback_chunk_target_tokens = fallback_chunk_target_tokens
+        self.freemodel_chunk_target_tokens = freemodel_chunk_target_tokens
         self.chunk_overlap_tokens = chunk_overlap_tokens
         self.max_concurrency = max(1, min(8, max_concurrency))
         self.cooldown_sec = max(0.0, cooldown_sec)
@@ -239,7 +243,9 @@ class LLMRouter:
 
     def _effective_chunk_target(self, provider: LLMProvider) -> int:
         if provider.name in _TIGHT_TPM_PROVIDERS:
-            return min(self.chunk_target_tokens, self.fallback_chunk_target_tokens)
+            return min(self.chunk_target_tokens, self.fallback_chunk_target_tokens, 2800)
+        if provider.name == "freemodel":
+            return min(self.chunk_target_tokens, self.freemodel_chunk_target_tokens)
         return self.chunk_target_tokens
 
     def _effective_concurrency(self, chain: list[LLMProvider]) -> int:
@@ -268,7 +274,7 @@ class LLMRouter:
                 result, usage = await provider.generate_json(system_prompt, user_prompt, schema)
                 return result, CallMeta(
                     provider=provider.name,
-                    model_id=provider.model_id,
+                    model_id=usage.model_id or provider.model_id,
                     input_tokens=usage.input_tokens,
                     output_tokens=usage.output_tokens,
                     latency_ms=usage.latency_ms,
@@ -300,6 +306,7 @@ class LLMRouter:
         schema: type[T],
         *,
         providers: list[LLMProvider] | None = None,
+        has_outer_fallback: bool = False,
     ) -> tuple[T, CallMeta]:
         chain = self._ordered_chain(providers)
         if not chain:
@@ -310,7 +317,11 @@ class LLMRouter:
             has_fallback = idx < len(chain) - 1
             try:
                 return await self._call_single_provider(
-                    provider, system_prompt, user_prompt, schema, has_fallback=has_fallback
+                    provider,
+                    system_prompt,
+                    user_prompt,
+                    schema,
+                    has_fallback=(has_fallback or has_outer_fallback),
                 )
             except LLMProviderError as exc:
                 last_err = exc
@@ -323,6 +334,13 @@ class LLMRouter:
                         status if status is not None else "unknown",
                         exc,
                         next_p.name,
+                    )
+                elif has_outer_fallback:
+                    logger.warning(
+                        "LLM provider %s failed (status=%s, reason=%s); outer failover pending",
+                        provider.name,
+                        status if status is not None else "unknown",
+                        exc,
                     )
                 else:
                     logger.warning(
@@ -341,19 +359,27 @@ class LLMRouter:
         schema: type[T],
         *,
         providers: list[LLMProvider] | None = None,
+        has_outer_fallback: bool = False,
         max_trims: int = 2,
+        trim_ratio: float = 0.6,
     ) -> tuple[T, CallMeta]:
-        """Retries with ~60% trimmed context if any provider returns HTTP 413 Payload Too Large."""
+        """Retries with trimmed context if any provider returns HTTP 413 Payload Too Large."""
         cur_text = context_text
         for trim_idx in range(max_trims + 1):
             sys_p, usr_p = prompt_builder(cur_text, detected_lang, schema)
             try:
-                return await self.generate_json(sys_p, usr_p, schema, providers=providers)
+                return await self.generate_json(
+                    sys_p,
+                    usr_p,
+                    schema,
+                    providers=providers,
+                    has_outer_fallback=has_outer_fallback,
+                )
             except LLMAllProvidersFailedError as exc:
                 is_413 = "413" in str(exc)
                 if not is_413 or trim_idx >= max_trims:
                     raise
-                trimmed = _trim_text_ratio(cur_text, 0.6)
+                trimmed = _trim_text_ratio(cur_text, trim_ratio)
                 if len(trimmed) >= len(cur_text):
                     raise
                 logger.warning(
@@ -372,6 +398,9 @@ class LLMRouter:
         *,
         target_tokens: int | None = None,
         providers: list[LLMProvider] | None = None,
+        has_outer_fallback: bool = False,
+        max_trims: int = 2,
+        trim_ratio: float = 0.6,
         is_cancelled: Callable[[], bool] | None = None,
     ) -> tuple[str, list[CallMeta]]:
         """Uses direct timestamped transcript when short, or Map-Reduce digest with pacing/413 recovery."""
@@ -413,6 +442,9 @@ class LLMRouter:
                 transcript.detected_lang,
                 ChunkDigestOutput,
                 providers=providers,
+                has_outer_fallback=has_outer_fallback,
+                max_trims=max_trims,
+                trim_ratio=trim_ratio,
             )
             part = (
                 f"[{format_hhmmss(ch.start_sec)} - {format_hhmmss(ch.end_sec)}]\n"
@@ -448,75 +480,63 @@ class LLMRouter:
         *,
         is_cancelled: Callable[[], bool] | None = None,
     ) -> tuple[T, CallMeta]:
-        """Skips 429-cooled providers, runs adaptive chunking, and recovers cleanly from HTTP 413."""
+        """Provider-by-provider waterfall ensuring EVERY hop re-chunks to the target provider's budget."""
         chain = self._ordered_chain()
         if not chain:
             raise LLMAllProvidersFailedError("No LLM providers configured")
         if is_cancelled is not None and is_cancelled():
             raise asyncio.CancelledError()
 
-        primary = chain[0]
-        full_formatted = (
-            "\n\n".join(
-                f"[{format_hhmmss(s.start_sec)}] {s.text.strip()}"
-                for s in transcript.segments
-                if s.text.strip()
-            )
-            or transcript.text
-        )
-        est_tokens = estimate_tokens(full_formatted)
-        has_fallback = len(chain) > 1
-        primary_target = self._effective_chunk_target(primary)
+        last_err: Exception | None = None
+        prev_name = ""
+        for idx, provider in enumerate(chain):
+            if is_cancelled is not None and is_cancelled():
+                raise asyncio.CancelledError()
+            has_outer_fallback = idx < len(chain) - 1
+            target = self._effective_chunk_target(provider)
+            conc = self._effective_concurrency([provider])
+            is_tight = provider.name in _TIGHT_TPM_PROVIDERS
+            max_trims = 1 if is_tight else 2
+            trim_ratio = 0.5 if is_tight else 0.6
 
-        # Fast path: single-shot or already respecting primary's tight-TPM budget.
-        if not has_fallback or est_tokens <= self.fallback_chunk_target_tokens:
-            ctx, metas = await self._prepare_context_text(
-                transcript,
-                target_tokens=primary_target,
-                providers=chain,
-                is_cancelled=is_cancelled,
-            )
-            out, meta = await self._call_with_413_recovery(
-                prompt_builder, ctx, transcript.detected_lang, schema, providers=chain
-            )
-            return out, _combine_meta([*metas, meta])
+            if idx > 0:
+                logger.warning(
+                    "LLM failover: %s (reason=%s) -> %s (re-chunking to %d tokens, concurrency=%d)",
+                    prev_name,
+                    last_err,
+                    provider.name,
+                    target,
+                    conc,
+                )
+            try:
+                ctx, metas = await self._prepare_context_text(
+                    transcript,
+                    target_tokens=target,
+                    providers=[provider],
+                    has_outer_fallback=has_outer_fallback,
+                    max_trims=max_trims,
+                    trim_ratio=trim_ratio,
+                    is_cancelled=is_cancelled,
+                )
+                out, meta = await self._call_with_413_recovery(
+                    prompt_builder,
+                    ctx,
+                    transcript.detected_lang,
+                    schema,
+                    providers=[provider],
+                    has_outer_fallback=has_outer_fallback,
+                    max_trims=max_trims,
+                    trim_ratio=trim_ratio,
+                )
+                return out, _combine_meta([*metas, meta])
+            except (LLMProviderError, LLMAllProvidersFailedError) as exc:
+                last_err = exc
+                prev_name = provider.name
 
-        # Try primary with its large budget; fail over cleanly on 429/413/5xx.
-        try:
-            ctx, metas = await self._prepare_context_text(
-                transcript,
-                target_tokens=primary_target,
-                providers=[primary],
-                is_cancelled=is_cancelled,
-            )
-            out, meta = await self._call_with_413_recovery(
-                prompt_builder, ctx, transcript.detected_lang, schema, providers=[primary]
-            )
-            return out, _combine_meta([*metas, meta])
-        except (LLMProviderError, LLMAllProvidersFailedError) as exc:
-            fallback_chain = self._ordered_chain(chain[1:])
-            if not fallback_chain:
-                raise
-            next_p = fallback_chain[0]
-            fb_target = self._effective_chunk_target(next_p)
-            logger.warning(
-                "LLM failover: %s (reason=%s) -> %s (re-chunking to %d tokens, concurrency=%d)",
-                primary.name,
-                exc,
-                next_p.name,
-                fb_target,
-                self._effective_concurrency(fallback_chain),
-            )
-            ctx, metas = await self._prepare_context_text(
-                transcript,
-                target_tokens=fb_target,
-                providers=fallback_chain,
-                is_cancelled=is_cancelled,
-            )
-            out, meta = await self._call_with_413_recovery(
-                prompt_builder, ctx, transcript.detected_lang, schema, providers=fallback_chain
-            )
-            return out, _combine_meta([*metas, meta])
+        assert last_err is not None
+        if isinstance(last_err, LLMAllProvidersFailedError):
+            raise last_err
+        raise LLMAllProvidersFailedError(f"All LLM providers failed: {last_err}") from last_err
 
     async def generate_key_points(
         self,

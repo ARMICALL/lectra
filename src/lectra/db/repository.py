@@ -16,6 +16,8 @@ from lectra.security.rate_limit import current_week_window_start
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 INFLIGHT_STATES = ("QUEUED", "RESOLVING", "NORMALIZING", "TRANSCRIBING", "PROCESSING_LLM")
 TERMINAL_STATES = ("COMPLETED", "FAILED", "CANCELLED")
+VALID_CLEAN_CHAT_MODES = ("smart", "auto_1m", "auto_5m", "manual")
+VALID_MESSAGE_ROLES = ("panel", "status", "artifact", "qa", "user_input")
 _FTS_RESERVED = frozenset({"and", "or", "not", "near"})
 _FTS_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -82,8 +84,19 @@ class Repository:
         await self._conn.executescript(schema_sql)
         await self._conn.execute("PRAGMA foreign_keys = ON;")
         await self._migrate_study_artifacts_allow_anki()
+        await self._migrate_users_clean_chat_mode()
         await self._backfill_transcripts_fts()
         await self._conn.commit()
+
+    async def _migrate_users_clean_chat_mode(self) -> None:
+        """Idempotently adds users.clean_chat_mode for legacy databases."""
+        async with self.conn.execute("PRAGMA table_info(users)") as cur:
+            cols = {str(r[1]) for r in await cur.fetchall()}
+        if "clean_chat_mode" in cols:
+            return
+        await self.conn.execute(
+            "ALTER TABLE users ADD COLUMN clean_chat_mode TEXT NOT NULL DEFAULT 'smart'"
+        )
 
     async def _migrate_study_artifacts_allow_anki(self) -> None:
         """Upgrades legacy study_artifacts CHECK constraint to include 'anki' without losing rows."""
@@ -1011,3 +1024,109 @@ class Repository:
                     )
         await self.conn.commit()
         return True
+
+    # --- Clean Chat Preferences & Tracked Ephemeral Messages ---
+
+    async def get_clean_chat_mode(self, user_id: int) -> str:
+        async with self.conn.execute(
+            "SELECT clean_chat_mode FROM users WHERE telegram_id = ?", (user_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        if row is None or not row[0]:
+            return "smart"
+        mode = str(row[0]).strip().lower()
+        return mode if mode in VALID_CLEAN_CHAT_MODES else "smart"
+
+    async def set_clean_chat_mode(self, user_id: int, mode: str) -> str:
+        norm = (mode or "").strip().lower()
+        if norm not in VALID_CLEAN_CHAT_MODES:
+            raise ValueError(f"Unsupported clean_chat_mode: {mode}")
+        now = _utc_now_iso()
+        await self.conn.execute(
+            "UPDATE users SET clean_chat_mode = ?, last_seen_at = ? WHERE telegram_id = ?",
+            (norm, now, user_id),
+        )
+        await self.conn.commit()
+        return norm
+
+    async def track_message(
+        self,
+        *,
+        user_id: int,
+        chat_id: int,
+        message_id: int,
+        role: str,
+        delete_at: str | None = None,
+    ) -> None:
+        if role not in VALID_MESSAGE_ROLES:
+            raise ValueError(f"Unsupported message role: {role}")
+        now = _utc_now_iso()
+        await self.conn.execute(
+            """
+            INSERT INTO tracked_messages (user_id, chat_id, message_id, role, delete_at, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, message_id) DO UPDATE SET
+                user_id = excluded.user_id,
+                role = excluded.role,
+                delete_at = excluded.delete_at
+            """,
+            (user_id, chat_id, message_id, role, delete_at, now),
+        )
+        await self.conn.commit()
+
+    async def get_tracked_message(self, chat_id: int, message_id: int) -> dict[str, Any] | None:
+        async with self.conn.execute(
+            "SELECT * FROM tracked_messages WHERE chat_id = ? AND message_id = ?",
+            (chat_id, message_id),
+        ) as cur:
+            row = await cur.fetchone()
+        return dict(row) if row is not None else None
+
+    async def list_tracked_message_ids(
+        self,
+        user_id: int,
+        chat_id: int,
+        *,
+        roles: tuple[str, ...] | list[str] | None = None,
+    ) -> list[int]:
+        if roles:
+            placeholders = ",".join("?" for _ in roles)
+            query = (
+                f"SELECT message_id FROM tracked_messages "
+                f"WHERE user_id = ? AND chat_id = ? AND role IN ({placeholders}) "
+                f"ORDER BY id ASC"
+            )
+            params: tuple[Any, ...] = (user_id, chat_id, *roles)
+        else:
+            query = (
+                "SELECT message_id FROM tracked_messages "
+                "WHERE user_id = ? AND chat_id = ? ORDER BY id ASC"
+            )
+            params = (user_id, chat_id)
+        async with self.conn.execute(query, params) as cur:
+            return [int(r[0]) for r in await cur.fetchall()]
+
+    async def delete_tracked_records(self, chat_id: int, message_ids: list[int]) -> None:
+        if not message_ids:
+            return
+        placeholders = ",".join("?" for _ in message_ids)
+        await self.conn.execute(
+            f"DELETE FROM tracked_messages WHERE chat_id = ? AND message_id IN ({placeholders})",
+            (chat_id, *message_ids),
+        )
+        await self.conn.commit()
+
+    async def list_due_tracked_messages(
+        self, now_iso: str, *, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            """
+            SELECT id, user_id, chat_id, message_id, role, delete_at
+            FROM tracked_messages
+            WHERE delete_at IS NOT NULL AND delete_at <= ?
+            ORDER BY delete_at ASC
+            LIMIT ?
+            """,
+            (now_iso, max(1, limit)),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
