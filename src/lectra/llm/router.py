@@ -83,7 +83,7 @@ def build_providers_from_settings(settings: Settings) -> list[LLMProvider]:
                     api_keys=settings.gemini_api_key_list,
                     model_id=settings.gemini_model,
                     fallback_model_id=settings.gemini_fallback_model,
-                    timeout_sec=settings.llm_timeout_sec,
+                    timeout_sec=settings.gemini_timeout_sec,
                     proxy_url=_proxy_for("https://generativelanguage.googleapis.com"),
                     key_cooldown_sec=settings.llm_rate_limit_cooldown_sec,
                 )
@@ -96,7 +96,7 @@ def build_providers_from_settings(settings: Settings) -> list[LLMProvider]:
                     base_url=base,
                     api_key=settings.groq_api_key,
                     model_id=settings.groq_model,
-                    timeout_sec=settings.llm_timeout_sec,
+                    timeout_sec=settings.groq_timeout_sec,
                     proxy_url=_proxy_for(base),
                 )
             )
@@ -108,7 +108,7 @@ def build_providers_from_settings(settings: Settings) -> list[LLMProvider]:
                     base_url=base,
                     api_key=settings.openrouter_api_key,
                     model_id=settings.openrouter_model,
-                    timeout_sec=settings.llm_timeout_sec,
+                    timeout_sec=settings.openrouter_timeout_sec,
                     proxy_url=_proxy_for(base),
                 )
             )
@@ -121,7 +121,7 @@ def build_providers_from_settings(settings: Settings) -> list[LLMProvider]:
                     base_url=base,
                     api_key=settings.avalai_api_key.strip(),
                     model_id=settings.avalai_model.strip(),
-                    timeout_sec=settings.llm_timeout_sec,
+                    timeout_sec=settings.avalai_timeout_sec,
                     proxy_url=avalai_proxy,
                 )
             )
@@ -180,8 +180,8 @@ class LLMRouter:
         self,
         providers: list[LLMProvider],
         *,
-        max_retries: int = 2,
-        base_delay_sec: float = 1.0,
+        max_retries: int = 1,
+        base_delay_sec: float = 0.5,
         chunk_target_tokens: int = 16000,
         fallback_chunk_target_tokens: int = 2000,
         freemodel_chunk_target_tokens: int = 5500,

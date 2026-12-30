@@ -86,7 +86,7 @@ def test_default_settings_include_groq_and_gemini_disables_sdk_retries(monkeypat
     assert settings.llm_fallback_chunk_target_tokens == 2000
 
     providers = build_providers_from_settings(settings)
-    assert [p.name for p in providers[:2]] == ["gemini", "groq"]
+    assert [p.name for p in providers[:2]] == ["groq", "gemini"]
 
     captured: dict = {}
 

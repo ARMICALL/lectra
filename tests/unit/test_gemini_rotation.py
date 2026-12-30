@@ -48,7 +48,10 @@ def test_settings_gemini_key_list_and_backward_compat():
     assert multi.gemini_api_key_list == ["key_alpha", "key_beta", "key_gamma", "legacy_single"]
     assert multi.gemini_model == "gemini-2.5-flash"
     assert multi.gemini_fallback_model == "gemini-2.5-flash-lite"
-    assert multi.llm_provider_order_list == ["freemodel", "gemini", "groq", "openrouter", "avalai"]
+    assert multi.llm_provider_order_list == ["groq", "gemini", "freemodel", "avalai"]
+
+    blank_order = Settings(_env_file=None, llm_provider_order="   ")
+    assert blank_order.llm_provider_order_list == ["groq", "gemini", "freemodel", "avalai"]
 
     legacy = Settings(_env_file=None, gemini_api_keys="", gemini_api_key=" legacy_single ")
     assert legacy.gemini_api_key_list == ["legacy_single"]
@@ -268,16 +271,25 @@ async def test_pipeline_subtitle_first_skips_ffmpeg_and_asr(tmp_path: Path):
 def test_config_splits_and_strips_quotes_from_gemini_api_key_singular_and_freemodel_limits():
     settings = Settings(
         _env_file=None,
+        llm_provider_order="groq,gemini,freemodel,openrouter,avalai",
         gemini_api_keys="",
         gemini_api_key='"AQ.key1", \'AQ.key2\', AQ.key3 , "AQ.key4"',
         freemodel_in_api_key="fm-test",
+        groq_api_key="gq-test",
+        openrouter_api_key="or-test",
+        avalai_api_key="av-test",
     )
     assert settings.gemini_api_key_list == ["AQ.key1", "AQ.key2", "AQ.key3", "AQ.key4"]
-    built = build_providers_from_settings(settings)
-    fm = next(p for p in built if p.name == "freemodel")
-    assert fm.timeout_sec == 180.0
-    gp = next(p for p in built if p.name == "gemini")
-    assert len(gp._keys) == 4
+    built = {p.name: p for p in build_providers_from_settings(settings)}
+    assert built["freemodel"].timeout_sec == 35.0
+    assert built["gemini"].timeout_sec == 30.0
+    assert built["groq"].timeout_sec == 25.0
+    assert built["openrouter"].timeout_sec == 35.0
+    assert built["avalai"].timeout_sec == 85.0
+    assert len(built["gemini"]._keys) == 4
+    r = LLMRouter(list(built.values()))
+    assert r.max_retries == 1
+    assert r.base_delay_sec == 0.5
 
 
 @pytest.mark.asyncio

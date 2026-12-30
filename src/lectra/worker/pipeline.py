@@ -19,6 +19,7 @@ from lectra.export.formatter import artifact_to_markdown
 from lectra.ingestion.models import IngestionError, ResolvedMedia
 from lectra.llm.prompts import PROMPT_VERSION
 from lectra.llm.router import LLMAllProvidersFailedError, LLMRouter
+from lectra.llm.telemetry import estimate_cost_usd, format_job_usage_log
 from lectra.security.file_check import safe_rmtree, sha256_file
 from lectra.security.url_policy import sanitize_log_detail
 
@@ -107,6 +108,7 @@ class LecturePipeline:
         content_cache_enabled: bool = True,
         content_cache_version: str = "v1",
         singleflight: SingleflightRegistry | None = None,
+        pricing_overrides: dict[str, tuple[float, float]] | None = None,
     ) -> None:
         self.repo = repo
         self.resolver = resolver
@@ -117,6 +119,7 @@ class LecturePipeline:
         self.content_cache_enabled = content_cache_enabled
         self.content_cache_version = content_cache_version
         self.singleflight = singleflight
+        self.pricing_overrides = pricing_overrides or {}
         self._sem = asyncio.Semaphore(max(1, max_concurrent_jobs))
         self._inflight_urls: dict[str, asyncio.Future[int]] = {}
         self._inflight_lock = asyncio.Lock()
@@ -344,10 +347,41 @@ class LecturePipeline:
                 if self._inflight_urls.get(key) is fut:
                     self._inflight_urls.pop(key, None)
 
+    async def _log_usage(
+        self,
+        *,
+        task_mode: str,
+        meta,
+        user_id: int | None,
+        job_id: int | None,
+        transcript_id: int,
+    ) -> None:
+        cost = estimate_cost_usd(
+            meta.provider,
+            meta.model_id,
+            meta.input_tokens,
+            meta.output_tokens,
+            self.pricing_overrides,
+        )
+        await self.repo.record_llm_usage(
+            task_mode=task_mode,
+            provider=meta.provider,
+            model_id=meta.model_id,
+            input_tokens=meta.input_tokens,
+            output_tokens=meta.output_tokens,
+            est_cost_usd=cost,
+            latency_ms=meta.latency_ms,
+            user_id=user_id,
+            job_id=job_id,
+            transcript_id=transcript_id,
+        )
+
     async def generate_llm_artifacts(
         self,
         transcript_id: int,
         *,
+        user_id: int | None = None,
+        job_id: int | None = None,
         is_cancelled: Callable[[], bool] | None = None,
     ) -> tuple[bool, int, dict[str, Any] | None]:
         """Generates missing L2-cached LLM artifacts. Returns (ok, cache_hit_level, key_points_json)."""
@@ -383,6 +417,13 @@ class LecturePipeline:
                 output_tokens=meta.output_tokens,
                 latency_ms=meta.latency_ms,
             )
+            await self._log_usage(
+                task_mode="key_points",
+                meta=meta,
+                user_id=user_id,
+                job_id=job_id,
+                transcript_id=transcript_id,
+            )
 
         # exam_points
         ex_key = compute_l2_cache_key(t_sha, PROMPT_VERSION, "exam_points", "fa")
@@ -404,6 +445,13 @@ class LecturePipeline:
                 output_tokens=meta.output_tokens,
                 latency_ms=meta.latency_ms,
             )
+            await self._log_usage(
+                task_mode="exam_points",
+                meta=meta,
+                user_id=user_id,
+                job_id=job_id,
+                transcript_id=transcript_id,
+            )
 
         # si_digest
         si_key = compute_l2_cache_key(t_sha, PROMPT_VERSION, "si_digest", "fa")
@@ -424,6 +472,13 @@ class LecturePipeline:
                 input_tokens=meta.input_tokens,
                 output_tokens=meta.output_tokens,
                 latency_ms=meta.latency_ms,
+            )
+            await self._log_usage(
+                task_mode="si_digest",
+                meta=meta,
+                user_id=user_id,
+                job_id=job_id,
+                transcript_id=transcript_id,
             )
 
         # translation_fa (only for non-Persian lectures)
@@ -449,6 +504,13 @@ class LecturePipeline:
                     input_tokens=meta.input_tokens,
                     output_tokens=meta.output_tokens,
                     latency_ms=meta.latency_ms,
+                )
+                await self._log_usage(
+                    task_mode="translation_fa",
+                    meta=meta,
+                    user_id=user_id,
+                    job_id=job_id,
+                    transcript_id=transcript_id,
                 )
 
         return True, (2 if all_hit else 0), key_points_json
@@ -576,7 +638,10 @@ class LecturePipeline:
         try:
             t_llm = time.monotonic()
             _ok, l2_level, kp_json = await self.generate_llm_artifacts(
-                transcript_id, is_cancelled=is_cancelled
+                transcript_id,
+                user_id=item.user_id,
+                job_id=item.job_id,
+                is_cancelled=is_cancelled,
             )
             timings.llm_s = time.monotonic() - t_llm
             hit_level = 2 if (l1_level > 0 and l2_level == 2) else l1_level
@@ -587,6 +652,18 @@ class LecturePipeline:
                 cache_hit_level=hit_level,
             )
             await self._emit(on_status, "COMPLETED", 100.0)
+            usage_tot = await self.repo.get_job_usage_totals(item.job_id)
+            logger.info(
+                "%s",
+                format_job_usage_log(
+                    item.job_id,
+                    usage_tot["provider"],
+                    usage_tot["model_id"],
+                    usage_tot["in_tok"],
+                    usage_tot["out_tok"],
+                    usage_tot["est_cost_usd"],
+                ),
+            )
             logger.info(
                 "Job %d timings: backend=%s cache_l=%d download_s=%.2f ffmpeg_s=%.2f asr_s=%.2f llm_s=%.2f total_s=%.2f",
                 item.job_id,

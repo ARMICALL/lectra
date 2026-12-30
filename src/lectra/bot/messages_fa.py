@@ -81,8 +81,18 @@ ERROR_MESSAGES_FA: dict[str, str] = {
 }
 
 
+PROGRESS_WAIT_NOTICE = (
+    f"{RLM}⏳ ممکن است این فرایند چند دقیقه طول بکشد و درصد در مقاطعی مکث کند؛ "
+    f"لطفاً منتظر بمانید. از صبر شما ممنونیم."
+)
+_ACTIVE_PROGRESS_STATES = frozenset(
+    {"QUEUED", "RESOLVING", "NORMALIZING", "TRANSCRIBING", "PROCESSING_LLM"}
+)
+
+
 def render_progress_text(state: str, pct: float = 0.0, detail: str = "") -> str:
     label = STAGE_LABELS.get(state, STAGE_LABELS["QUEUED"])
+    text = label
     if state in {"TRANSCRIBING", "RESOLVING", "NORMALIZING"} and pct > 0:
         pct_i = max(0, min(100, round(pct)))
         filled = pct_i // 10
@@ -90,8 +100,10 @@ def render_progress_text(state: str, pct: float = 0.0, detail: str = "") -> str:
         extra = f"\n{RLM}<code>[{bar}] {pct_i}%</code>"
         if detail == "waiting_shared":
             extra += f"\n{RLM}♻️ در حال اتصال به پردازش هم‌زمان همین کلاس…"
-        return label + extra
-    return label
+        text = label + extra
+    if state in _ACTIVE_PROGRESS_STATES:
+        text += f"\n{PROGRESS_WAIT_NOTICE}"
+    return text
 
 
 def format_error_fa(error_code: str | None) -> str:
@@ -544,3 +556,42 @@ def render_chat_settings_text(current_mode: str) -> str:
         f"{RLM}• <b>دستی:</b> پیام‌ها فقط با دکمه «✖️ بستن از چت» یا «🧹 پاک‌سازی چت» حذف می‌شوند.\n\n"
         f"{RLM}📚 <i>هیچ‌کدام از این حالت‌ها جزوه‌های ذخیره‌شده در تاریخچه را حذف نمی‌کنند.</i>"
     )
+
+
+USAGE_ADMIN_ONLY_MSG = f"{RLM}⛔ دسترسی به آمار مصرف کلی فقط برای مدیر ربات مجاز است."
+
+
+def render_usage_report_html(report: dict[str, Any], *, scope_label: str = "کل سیستم") -> str:
+    safe_scope = html.escape(scope_label, quote=True)
+    lectures = int(report.get("lectures") or 0)
+    calls = int(report.get("total_calls") or 0)
+    total_in = int(report.get("total_in") or 0)
+    total_out = int(report.get("total_out") or 0)
+    avg_in = int(report.get("avg_in_per_lecture") or 0)
+    avg_out = int(report.get("avg_out_per_lecture") or 0)
+    total_cost = float(report.get("total_cost_usd") or 0.0)
+    avg_cost = float(report.get("avg_cost_per_lecture") or 0.0)
+
+    lines = [
+        f"{RLM}📈 <b>گزارش مصرف توکن و هزینه ({safe_scope})</b>\n",
+        f"{RLM}• تعداد جلسات دارای تحلیل: <b>{lectures}</b> ({calls} فراخوانی)",
+        f"{RLM}• میانگین ورودی/خروجی به ازای هر جلسه: <b>{avg_in:,}</b> / <b>{avg_out:,}</b> توکن",
+        f"{RLM}• مجموع توکن: <b>{total_in:,}</b> ورودی · <b>{total_out:,}</b> خروجی",
+        f"{RLM}• هزینه تخمینی: <b>${total_cost:.5f}</b> (میانگین جلسه: <b>${avg_cost:.5f}</b>)",
+    ]
+    rows = report.get("by_provider") or []
+    if rows:
+        lines.append(f"\n{RLM}<b>تفکیک ارائه‌دهنده / مدل:</b>")
+        for r in rows[:10]:
+            p = html.escape(str(r.get("provider") or "—"), quote=True)
+            m = html.escape(str(r.get("model_id") or "—"), quote=True)
+            c = int(r.get("calls") or 0)
+            i_tok = int(r.get("in_tok") or 0)
+            o_tok = int(r.get("out_tok") or 0)
+            cost = float(r.get("cost_usd") or 0.0)
+            lines.append(
+                f"{RLM}• <code>{p}/{m}</code> — {c}× | {i_tok:,}→{o_tok:,} | ${cost:.5f}"
+            )
+    else:
+        lines.append(f"\n{RLM}<i>هنوز مصرفی ثبت نشده است.</i>")
+    return "\n".join(lines)

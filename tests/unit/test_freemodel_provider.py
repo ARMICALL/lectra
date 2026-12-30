@@ -84,8 +84,8 @@ def test_freemodel_custom_base_url_and_model_in_default_order():
         groq_api_key="q-key",
     )
     providers = build_providers_from_settings(settings)
-    assert [p.name for p in providers] == ["freemodel", "gemini", "groq"]
-    fm = providers[0]
+    assert [p.name for p in providers] == ["groq", "gemini", "freemodel"]
+    fm = providers[2]
     assert isinstance(fm, OpenAICompatibleProvider)
     assert fm.base_url == "https://custom.freemodel.example/v1"
     assert fm.model_id == "custom-model"

@@ -159,3 +159,30 @@ CREATE INDEX IF NOT EXISTS idx_tracked_messages_user_role
     ON tracked_messages(user_id, role);
 CREATE INDEX IF NOT EXISTS idx_tracked_messages_due
     ON tracked_messages(delete_at) WHERE delete_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS llm_usage_logs (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER,
+    job_id        INTEGER,
+    transcript_id INTEGER,
+    task_mode     TEXT NOT NULL,
+    provider      TEXT NOT NULL,
+    model_id      TEXT NOT NULL,
+    input_tokens  INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    est_cost_usd  REAL NOT NULL DEFAULT 0.0,
+    latency_ms    INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_llm_usage_logs_job ON llm_usage_logs(job_id);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_logs_provider ON llm_usage_logs(provider, model_id);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_logs_user ON llm_usage_logs(user_id);
+
+CREATE TABLE IF NOT EXISTS user_quotas (
+    user_id              INTEGER PRIMARY KEY,
+    daily_limit_override INTEGER,
+    is_blocked           INTEGER NOT NULL DEFAULT 0 CHECK (is_blocked IN (0, 1)),
+    updated_at           TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(telegram_id) ON DELETE CASCADE
+);

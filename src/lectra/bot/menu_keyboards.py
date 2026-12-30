@@ -9,7 +9,7 @@ from urllib.parse import urlencode, urlparse, urlunparse
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
-from lectra.bot.keyboards import _cb, build_result_keyboard
+from lectra.bot.keyboards import _cb, build_home_row, build_result_keyboard
 from lectra.bot.messages_fa import format_short_date, safe_job_title
 
 HISTORY_PAGE_SIZE = 5
@@ -68,7 +68,11 @@ def build_lecture_webapp_url(base_url: str, job_id: int) -> str:
     return urlunparse(parsed._replace(query=new_query))
 
 
-def build_main_menu_keyboard(webapp_url: str = "") -> InlineKeyboardMarkup:
+def build_main_menu_keyboard(
+    webapp_url: str = "",
+    *,
+    is_admin: bool = False,
+) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     if webapp_url:
         rows.append(
@@ -99,6 +103,8 @@ def build_main_menu_keyboard(webapp_url: str = "") -> InlineKeyboardMarkup:
             ],
         ]
     )
+    if is_admin:
+        rows.append([InlineKeyboardButton(text="🛡 پنل ادمین", callback_data=_cb("adm:home"))])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -260,9 +266,9 @@ def build_job_detail_keyboard(
     rows.append(
         [
             InlineKeyboardButton(text="⬅️ بازگشت به تاریخچه", callback_data=_cb(f"menu:history:{page}")),
-            InlineKeyboardButton(text="🏠 منوی اصلی", callback_data=_cb("menu:home")),
         ]
     )
+    rows.append(build_home_row())
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -273,13 +279,12 @@ def build_summary_back_keyboard(
     has_llm: bool,
 ) -> InlineKeyboardMarkup:
     base = build_result_keyboard(job_id, detected_lang, has_llm)
-    rows = [list(row) for row in base.inline_keyboard]
+    # Strip trailing home row so it stays once at the very bottom.
+    rows = [list(row) for row in base.inline_keyboard[:-1]]
     rows.append(
-        [
-            InlineKeyboardButton(text="⬅️ بازگشت به تاریخچه", callback_data=_cb(f"menu:history:{page}")),
-            InlineKeyboardButton(text="🏠 منوی اصلی", callback_data=_cb("menu:home")),
-        ]
+        [InlineKeyboardButton(text="⬅️ بازگشت به تاریخچه", callback_data=_cb(f"menu:history:{page}"))]
     )
+    rows.append(build_home_row())
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

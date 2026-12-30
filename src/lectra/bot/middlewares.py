@@ -1,4 +1,4 @@
-"""aiogram 3.x middlewares for user upsert, ban checks, and safe error boundaries."""
+"""aiogram 3.x middlewares for user upsert, ban checks, admin bypass, and safe error boundaries."""
 
 from __future__ import annotations
 
@@ -16,9 +16,15 @@ logger = logging.getLogger(__name__)
 
 
 class UserContextMiddleware(BaseMiddleware):
-    def __init__(self, repo: Repository, default_quota: int = 3) -> None:
+    def __init__(
+        self,
+        repo: Repository,
+        default_quota: int = 3,
+        admin_ids: frozenset[int] = frozenset(),
+    ) -> None:
         self.repo = repo
         self.default_quota = default_quota
+        self.admin_ids = admin_ids
 
     async def __call__(
         self,
@@ -28,16 +34,20 @@ class UserContextMiddleware(BaseMiddleware):
     ) -> Any:
         tg_user = getattr(event, "from_user", None)
         if tg_user is not None:
+            uid = int(tg_user.id)
             user_row = await self.repo.upsert_user(
-                telegram_id=tg_user.id,
+                telegram_id=uid,
                 username=tg_user.username,
                 first_name=tg_user.first_name,
                 default_quota=self.default_quota,
             )
-            if user_row.get("is_banned"):
-                if isinstance(event, CallbackQuery):
-                    await event.answer("حساب شما محدود شده است.", show_alert=True)
-                return None
+            if uid not in self.admin_ids:
+                qo = await self.repo.get_user_quota_override(uid)
+                blocked = bool(user_row.get("is_banned")) or bool(qo and qo.get("is_blocked"))
+                if blocked:
+                    if isinstance(event, CallbackQuery):
+                        await event.answer("حساب شما محدود شده است.", show_alert=True)
+                    return None
             data["db_user"] = user_row
 
         try:

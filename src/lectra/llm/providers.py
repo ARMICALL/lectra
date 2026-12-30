@@ -191,12 +191,22 @@ class GeminiProvider:
                 store=False,
                 timeout=self.timeout_sec,
             )
+        except TimeoutError as exc:
+            raise LLMProviderError(
+                f"{label} timed out after {self.timeout_sec:.0f}s",
+                status_code=408,
+            ) from exc
         except Exception as exc:
             status_code = _extract_status_code(exc)
             msg = str(exc)
             low = msg.lower()
             if status_code == 429 or "429" in msg or "resource_exhausted" in low or "rate limit" in low:
                 raise LLMRateLimitError(f"{label} rate limited (429)") from exc
+            if "timeout" in low or "timed out" in low:
+                raise LLMProviderError(
+                    f"{label} timed out ({type(exc).__name__})",
+                    status_code=408,
+                ) from exc
             if status_code is not None:
                 raise LLMProviderError(
                     f"{label} request failed (HTTP {status_code}: {type(exc).__name__})",
@@ -303,7 +313,14 @@ class OpenAICompatibleProvider:
                 {"role": "user", "content": user_prompt},
             ],
         }
-        client_kwargs: dict = {"timeout": self.timeout_sec}
+        client_kwargs: dict = {
+            "timeout": httpx.Timeout(
+                connect=min(10.0, self.timeout_sec),
+                read=self.timeout_sec,
+                write=min(15.0, self.timeout_sec),
+                pool=10.0,
+            )
+        }
         if self.proxy_url:
             client_kwargs["proxy"] = self.proxy_url
         try:
@@ -313,6 +330,11 @@ class OpenAICompatibleProvider:
                     headers=headers,
                     json=payload,
                 )
+        except httpx.TimeoutException as exc:
+            raise LLMProviderError(
+                f"{self.name} timed out after {self.timeout_sec:.0f}s ({type(exc).__name__})",
+                status_code=408,
+            ) from exc
         except httpx.HTTPError as exc:
             raise LLMProviderError(f"{self.name} HTTP error: {type(exc).__name__}") from exc
 

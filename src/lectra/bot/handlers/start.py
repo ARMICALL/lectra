@@ -27,7 +27,8 @@ async def cmd_start(
     settings: Settings | None = None,
 ) -> None:
     webapp_url = settings.safe_webapp_url if settings is not None else ""
-    kb = build_main_menu_keyboard(webapp_url=webapp_url)
+    is_adm = bool(settings is not None and message.from_user and settings.is_admin(message.from_user.id))
+    kb = build_main_menu_keyboard(webapp_url=webapp_url, is_admin=is_adm)
     if bot is not None and repo is not None and message.from_user is not None:
         await replace_panel(
             bot, repo, int(message.from_user.id), message.chat.id, MENU_HOME_TEXT, kb

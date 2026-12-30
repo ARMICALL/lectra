@@ -145,10 +145,15 @@ async def _deliver_cloned_cache_hit(
 
 
 async def _check_pre_quota_gates(
-    message: Message, repo: Repository, cooldown: UserCooldownLimiter
+    message: Message,
+    repo: Repository,
+    cooldown: UserCooldownLimiter,
+    settings: Settings | None = None,
 ) -> bool:
     assert message.from_user is not None
     uid = message.from_user.id
+    if settings is not None and settings.is_admin(uid):
+        return True
     if await repo.has_active_job(uid):
         await message.answer(format_error_fa("ACTIVE_JOB_EXISTS"), parse_mode="HTML")
         return False
@@ -159,13 +164,21 @@ async def _check_pre_quota_gates(
     return True
 
 
-async def _reserve_quota_or_notify(message: Message, repo: Repository) -> bool:
+async def _reserve_quota_or_notify(
+    message: Message,
+    repo: Repository,
+    settings: Settings | None = None,
+) -> tuple[bool, bool]:
+    """Returns (allowed, quota_charged). Admins bypass quota with quota_charged=False."""
     assert message.from_user is not None
-    reserved, _remaining = await repo.try_reserve_quota(message.from_user.id)
+    uid = message.from_user.id
+    if settings is not None and settings.is_admin(uid):
+        return True, False
+    reserved, _remaining = await repo.try_reserve_quota(uid)
     if not reserved:
         await message.answer(format_error_fa("QUOTA_EXCEEDED"), parse_mode="HTML")
-        return False
-    return True
+        return False, False
+    return True, True
 
 
 async def _try_cache_or_singleflight(
@@ -291,7 +304,7 @@ async def handle_upload(
         await message.answer(format_error_fa(code), parse_mode="HTML")
         return
 
-    if not await _check_pre_quota_gates(message, repo, cooldown):
+    if not await _check_pre_quota_gates(message, repo, cooldown, settings):
         return
 
     cache_key = make_telegram_cache_key(file_unique_id)
@@ -311,7 +324,8 @@ async def handle_upload(
     if handled:
         return
 
-    if not await _reserve_quota_or_notify(message, repo):
+    allowed, charged = await _reserve_quota_or_notify(message, repo, settings)
+    if not allowed:
         if sf_fut is not None and singleflight is not None and cache_key is not None:
             await singleflight.resolve(
                 (cache_key, settings.content_cache_version), sf_fut, populated=False
@@ -330,7 +344,7 @@ async def handle_upload(
         source_domain="telegram_upload",
         canonical_url_hash=None,
         source_label=display_name,
-        quota_charged=True,
+        quota_charged=charged,
         telegram_file_id=file_id,
     )
     progress_msg = await message.answer(
@@ -371,7 +385,8 @@ async def handle_upload(
                 (cache_key, settings.content_cache_version), sf_fut, populated=False
             )
         await repo.update_job_state(job_id, "FAILED", error_code="QUEUE_FULL")
-        await repo.refund_quota(message.from_user.id)
+        if charged:
+            await repo.refund_quota(message.from_user.id)
         await progress_msg.edit_text(format_error_fa("QUEUE_FULL"), parse_mode="HTML")
 
 
@@ -399,7 +414,7 @@ async def handle_text_url(
         await message.answer(format_error_fa(exc.code), parse_mode="HTML", reply_markup=kb)
         return
 
-    if not await _check_pre_quota_gates(message, repo, cooldown):
+    if not await _check_pre_quota_gates(message, repo, cooldown, settings):
         return
 
     cache_key, bypass_reason = make_url_cache_key(parsed.raw)
@@ -421,7 +436,8 @@ async def handle_text_url(
         return
 
     version = settings.content_cache_version if settings is not None else "v1"
-    if not await _reserve_quota_or_notify(message, repo):
+    allowed, charged = await _reserve_quota_or_notify(message, repo, settings)
+    if not allowed:
         if sf_fut is not None and singleflight is not None and cache_key is not None:
             await singleflight.resolve((cache_key, version), sf_fut, populated=False)
         return
@@ -441,7 +457,7 @@ async def handle_text_url(
         source_domain=parsed.hostname,
         canonical_url_hash=url_hash if is_public else None,
         source_label=safe_label,
-        quota_charged=True,
+        quota_charged=charged,
     )
     progress_msg = await message.answer(
         render_progress_text("QUEUED"),
@@ -470,5 +486,6 @@ async def handle_text_url(
         if sf_fut is not None and singleflight is not None and cache_key is not None:
             await singleflight.resolve((cache_key, version), sf_fut, populated=False)
         await repo.update_job_state(job_id, "FAILED", error_code="QUEUE_FULL")
-        await repo.refund_quota(message.from_user.id)
+        if charged:
+            await repo.refund_quota(message.from_user.id)
         await progress_msg.edit_text(format_error_fa("QUEUE_FULL"), parse_mode="HTML")

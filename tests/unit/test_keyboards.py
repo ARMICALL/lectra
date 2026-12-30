@@ -3,16 +3,34 @@
 from __future__ import annotations
 
 from lectra.bot.keyboards import (
+    HOME_BUTTON_TEXT,
     build_chat_exit_keyboard,
     build_flashcard_keyboard,
     build_result_keyboard,
+    build_study_back_keyboard,
     parse_artifact_callback,
     parse_export_callback,
     parse_flashcard_callback,
     parse_retry_llm_callback,
     parse_study_callback,
 )
-from lectra.bot.menu_keyboards import build_job_detail_keyboard, parse_menu_callback
+from lectra.bot.menu_keyboards import (
+    build_job_detail_keyboard,
+    build_summary_back_keyboard,
+    parse_menu_callback,
+)
+
+
+def _assert_full_width_home_bottom(markup) -> None:
+    last_row = markup.inline_keyboard[-1]
+    assert len(last_row) == 1
+    assert last_row[0].text == HOME_BUTTON_TEXT
+    assert last_row[0].callback_data == "menu:home"
+    # Ensure no duplicate Home buttons anywhere else in the keyboard
+    home_hits = sum(
+        1 for row in markup.inline_keyboard for btn in row if btn.callback_data == "menu:home"
+    )
+    assert home_hits == 1
 
 
 def _assert_every_cb_routable(markup, expected_job_id: int) -> list[str]:
@@ -140,3 +158,17 @@ def test_job_detail_and_flashcard_keyboards_are_clean_and_routable():
     cbs_done = _assert_every_cb_routable(kb_done, 77)
     assert "fc:reset:77" in cbs_done
     assert "study:spoiler:77" in cbs_done
+
+
+def test_all_lecture_and_tab_keyboards_have_full_width_home_bottom_row():
+    for kb in (
+        build_result_keyboard(42, "en", True),
+        build_result_keyboard(42, "fa", False),
+        build_job_detail_keyboard(42, page=1, detected_lang="en", has_llm=True),
+        build_summary_back_keyboard(42, page=1, detected_lang="en", has_llm=True),
+        build_flashcard_keyboard(42, index=0, total=3, revealed=False, is_known=False),
+        build_flashcard_keyboard(42, index=2, total=3, revealed=True, is_known=True, all_done=True),
+        build_study_back_keyboard(42, page=0),
+        build_chat_exit_keyboard(),
+    ):
+        _assert_full_width_home_bottom(kb)

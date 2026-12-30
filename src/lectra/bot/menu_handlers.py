@@ -47,12 +47,15 @@ from lectra.bot.messages_fa import (
     MENU_NEW_GUIDANCE,
     MENU_NEW_TEXT,
     MENU_SEARCH_PROMPT,
+    USAGE_ADMIN_ONLY_MSG,
     render_chat_settings_text,
     render_history_text,
     render_job_detail_text,
     render_quota_text,
+    render_usage_report_html,
 )
 from lectra.bot.search_handlers import SearchPromptStore
+from lectra.bot.study_sessions import StudySessionStore
 from lectra.config import Settings
 from lectra.db.repository import Repository
 from lectra.export.formatter import RLM, format_html_summary, utf16_len
@@ -136,7 +139,8 @@ async def cmd_menu(
     settings: Settings | None = None,
 ) -> None:
     webapp_url = settings.safe_webapp_url if settings is not None else ""
-    kb = build_main_menu_keyboard(webapp_url=webapp_url)
+    is_adm = bool(settings is not None and message.from_user and settings.is_admin(message.from_user.id))
+    kb = build_main_menu_keyboard(webapp_url=webapp_url, is_admin=is_adm)
     if bot is not None and repo is not None and message.from_user is not None:
         await replace_panel(
             bot, repo, int(message.from_user.id), message.chat.id, MENU_HOME_TEXT, kb
@@ -168,6 +172,39 @@ async def cmd_history(
         reply_markup=kb,
         disable_web_page_preview=True,
     )
+
+
+@router.message(Command("usage"))
+async def cmd_usage(
+    message: Message,
+    repo: Repository,
+    settings: Settings | None = None,
+    bot: Bot | None = None,
+) -> None:
+    if message.from_user is None:
+        return
+    user_id = int(message.from_user.id)
+    admin_ids = settings.admin_user_id_set if settings is not None else frozenset()
+    user_row = await repo.get_user(user_id)
+    is_admin = (user_row is not None and user_row.get("role") == "admin") or (user_id in admin_ids)
+
+    if admin_ids and not is_admin:
+        await message.answer(USAGE_ADMIN_ONLY_MSG, parse_mode="HTML")
+        return
+
+    if is_admin:
+        report = await repo.get_usage_report(user_id=None)
+        scope_label = "کل سیستم"
+    else:
+        report = await repo.get_usage_report(user_id=user_id)
+        scope_label = "حساب شما"
+
+    text = render_usage_report_html(report, scope_label=scope_label)
+    kb = build_back_home_keyboard()
+    if bot is not None:
+        await replace_panel(bot, repo, user_id, message.chat.id, text, kb)
+        return
+    await message.answer(text, parse_mode="HTML", reply_markup=kb)
 
 
 @router.callback_query(lambda c: parse_chat_callback(c.data) is not None)
@@ -238,6 +275,7 @@ async def handle_menu_callback(
     search_prompts: SearchPromptStore | None = None,
     settings: Settings | None = None,
     bot: Bot | None = None,
+    study_sessions: StudySessionStore | None = None,
 ) -> None:
     route = parse_menu_callback(callback.data)
     if route is None or callback.from_user is None:
@@ -250,9 +288,21 @@ async def handle_menu_callback(
         await track_message(repo, user_id, callback.message.chat.id, callback.message.message_id, "panel")
 
     if route.action == "home":
-        await safe_edit_menu(
-            callback, MENU_HOME_TEXT, build_main_menu_keyboard(webapp_url=webapp_url)
-        )
+        if study_sessions is not None:
+            study_sessions.end_session(user_id)
+        if search_prompts is not None:
+            search_prompts.clear(user_id)
+        is_adm = bool(settings is not None and settings.is_admin(user_id))
+        kb = build_main_menu_keyboard(webapp_url=webapp_url, is_admin=is_adm)
+        if bot is not None and isinstance(callback.message, Message):
+            mode = await repo.get_clean_chat_mode(user_id)
+            if mode == "smart":
+                await clear_by_role(bot, repo, user_id, callback.message.chat.id, ARTIFACT_ROLES)
+        try:
+            await safe_edit_menu(callback, MENU_HOME_TEXT, kb)
+        except TelegramBadRequest:
+            if bot is not None and isinstance(callback.message, Message):
+                await replace_panel(bot, repo, user_id, callback.message.chat.id, MENU_HOME_TEXT, kb)
         await safe_answer(callback)
         return
 

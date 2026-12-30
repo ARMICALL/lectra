@@ -58,6 +58,7 @@ from lectra.llm.chunker import estimate_tokens
 from lectra.llm.context import build_study_source_transcript
 from lectra.llm.router import LLMAllProvidersFailedError, LLMRouter
 from lectra.llm.schemas import AnkiDeckOutput, CheatSheetOutput, QuizOutput
+from lectra.llm.telemetry import estimate_cost_usd
 from lectra.security.rate_limit import UserCooldownLimiter
 
 logger = logging.getLogger(__name__)
@@ -340,8 +341,20 @@ async def _load_or_generate_flashcards(
         tr = build_study_source_transcript(
             t_row, key_points=kp_json, exam_points=ex_json, max_tokens=1800
         )
-        deck, _meta = await llm_router.generate_anki_cards(tr)
+        deck, meta = await llm_router.generate_anki_cards(tr)
         await repo.save_study_artifact(transcript_id, "anki", deck.model_dump_json())
+        await repo.record_llm_usage(
+            task_mode="flashcards",
+            provider=meta.provider,
+            model_id=meta.model_id,
+            input_tokens=meta.input_tokens,
+            output_tokens=meta.output_tokens,
+            est_cost_usd=estimate_cost_usd(
+                meta.provider, meta.model_id, meta.input_tokens, meta.output_tokens
+            ),
+            latency_ms=meta.latency_ms,
+            transcript_id=transcript_id,
+        )
     except LLMAllProvidersFailedError:
         await status_msg.edit_text(STUDY_LLM_ERROR, parse_mode="HTML")
         return None
@@ -629,8 +642,22 @@ async def _handle_quiz(
             tr = build_study_source_transcript(
                 t_row, key_points=kp_json, exam_points=ex_json, max_tokens=1800
             )
-            quiz, _meta = await llm_router.generate_quiz(tr)
+            quiz, meta = await llm_router.generate_quiz(tr)
             await repo.save_study_artifact(transcript_id, "quiz", quiz.model_dump_json())
+            await repo.record_llm_usage(
+                task_mode="quiz",
+                provider=meta.provider,
+                model_id=meta.model_id,
+                input_tokens=meta.input_tokens,
+                output_tokens=meta.output_tokens,
+                est_cost_usd=estimate_cost_usd(
+                    meta.provider, meta.model_id, meta.input_tokens, meta.output_tokens
+                ),
+                latency_ms=meta.latency_ms,
+                user_id=user_id,
+                job_id=job_id,
+                transcript_id=transcript_id,
+            )
         except LLMAllProvidersFailedError:
             await status_msg.edit_text(STUDY_LLM_ERROR, parse_mode="HTML")
             return
@@ -714,8 +741,22 @@ async def _handle_cheat_sheet(
             tr = build_study_source_transcript(
                 t_row, key_points=kp_json, exam_points=ex_json, max_tokens=1800
             )
-            cheat, _meta = await llm_router.generate_cheat_sheet(tr)
+            cheat, meta = await llm_router.generate_cheat_sheet(tr)
             await repo.save_study_artifact(transcript_id, "cheat_sheet", cheat.model_dump_json())
+            await repo.record_llm_usage(
+                task_mode="cheat_sheet",
+                provider=meta.provider,
+                model_id=meta.model_id,
+                input_tokens=meta.input_tokens,
+                output_tokens=meta.output_tokens,
+                est_cost_usd=estimate_cost_usd(
+                    meta.provider, meta.model_id, meta.input_tokens, meta.output_tokens
+                ),
+                latency_ms=meta.latency_ms,
+                user_id=user_id,
+                job_id=job_id,
+                transcript_id=transcript_id,
+            )
         except LLMAllProvidersFailedError:
             await status_msg.edit_text(STUDY_LLM_ERROR, parse_mode="HTML")
             return
@@ -755,6 +796,7 @@ async def handle_study_question(
     llm_router: LLMRouter,
     study_sessions: StudySessionStore,
     qa_cooldown: UserCooldownLimiter,
+    settings: Settings | None = None,
 ) -> None:
     if message.from_user is None or not message.text:
         return
@@ -763,14 +805,15 @@ async def handle_study_question(
     if session is None:
         return
 
-    wait = qa_cooldown.check_and_mark(user_id)
-    if wait > 0:
-        await message.answer(
-            STUDY_CHAT_RATE_LIMITED,
-            parse_mode="HTML",
-            reply_markup=build_chat_exit_keyboard(),
-        )
-        return
+    if not (settings is not None and settings.is_admin(user_id)):
+        wait = qa_cooldown.check_and_mark(user_id)
+        if wait > 0:
+            await message.answer(
+                STUDY_CHAT_RATE_LIMITED,
+                parse_mode="HTML",
+                reply_markup=build_chat_exit_keyboard(),
+            )
+            return
 
     owned = await _load_owned_transcript(repo, user_id, session.job_id)
     if owned is None or not owned[1]:
@@ -790,8 +833,22 @@ async def handle_study_question(
             kp_json = None
     try:
         tr = build_qa_context(t_row, kp_json, question, max_tokens=2200)
-        ans, _meta = await llm_router.answer_lecture_question(
+        ans, meta = await llm_router.answer_lecture_question(
             tr, question, list(session.turns)
+        )
+        await repo.record_llm_usage(
+            task_mode="qa",
+            provider=meta.provider,
+            model_id=meta.model_id,
+            input_tokens=meta.input_tokens,
+            output_tokens=meta.output_tokens,
+            est_cost_usd=estimate_cost_usd(
+                meta.provider, meta.model_id, meta.input_tokens, meta.output_tokens
+            ),
+            latency_ms=meta.latency_ms,
+            user_id=user_id,
+            job_id=session.job_id,
+            transcript_id=int(t_row["id"]),
         )
     except LLMAllProvidersFailedError:
         await status_msg.edit_text(

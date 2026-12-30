@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import BotCommand, BotCommandScopeDefault, MenuButtonCommands
+from aiohttp import web
 
 from lectra.asr.base import STTAdapter
 from lectra.asr.faster_whisper_adapter import FasterWhisperAdapter
@@ -18,7 +20,7 @@ from lectra.asr.groq_whisper_adapter import AutoFallbackSTTAdapter, GroqWhisperA
 from lectra.asr.tinyasr_adapter import TinyASRAdapter
 from lectra.bot import export_handlers, menu_handlers, search_handlers, study_handlers
 from lectra.bot.chat_cleaner import clear_by_role, replace_panel, start_sweeper
-from lectra.bot.handlers import artifacts, ingest, start
+from lectra.bot.handlers import admin, artifacts, ingest, start
 from lectra.bot.keyboards import build_result_keyboard
 from lectra.bot.messages_fa import format_error_fa
 from lectra.bot.middlewares import UserContextMiddleware
@@ -64,6 +66,41 @@ async def register_chat_menu_button(bot: Bot) -> None:
         await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
     except TelegramAPIError as exc:
         logger.warning("Could not set chat menu button: %s", exc)
+
+
+def parse_health_port(raw: str | None) -> int | None:
+    """Parses PORT env var strictly into 1..65535; returns None when unset or invalid."""
+    if raw is None or not raw.strip():
+        return None
+    try:
+        port = int(raw.strip())
+    except ValueError:
+        logger.warning("Ignoring invalid PORT value: %r", raw)
+        return None
+    if not (1 <= port <= 65535):
+        logger.warning("Ignoring out-of-range PORT value: %d", port)
+        return None
+    return port
+
+
+def build_health_app() -> web.Application:
+    async def _health(_request: web.Request) -> web.Response:
+        return web.json_response({"status": "ok"}, status=200)
+
+    app = web.Application()
+    app.router.add_get("/health", _health)
+    app.router.add_get("/", _health)
+    return app
+
+
+async def start_health_server(port: int, *, host: str = "0.0.0.0") -> web.AppRunner:
+    """Starts a lightweight asyncio HTTP health server on the active event loop."""
+    runner = web.AppRunner(build_health_app(), access_log=None)
+    await runner.setup()
+    site = web.TCPSite(runner, host=host, port=port)
+    await site.start()
+    logger.info("Health server listening on %s:%d", host, port)
+    return runner
 
 
 def _build_groq_adapter(settings: Settings) -> GroqWhisperAdapter:
@@ -155,6 +192,7 @@ async def run() -> None:
 
     llm_router = LLMRouter(
         providers,
+        max_retries=settings.llm_max_retries,
         chunk_target_tokens=settings.llm_chunk_target_tokens,
         fallback_chunk_target_tokens=settings.llm_fallback_chunk_target_tokens,
         freemodel_chunk_target_tokens=settings.freemodel_chunk_target_tokens,
@@ -188,6 +226,7 @@ async def run() -> None:
         content_cache_enabled=settings.content_cache_enabled,
         content_cache_version=settings.content_cache_version,
         singleflight=singleflight,
+        pricing_overrides=settings.parsed_llm_pricing,
     )
     editors: dict[int, ProgressEditor] = {}
 
@@ -273,10 +312,15 @@ async def run() -> None:
     study_sessions = StudySessionStore(ttl_sec=1800.0, max_turns=3)
     search_prompts = SearchPromptStore(ttl_sec=300.0)
     dp = Dispatcher()
-    mw = UserContextMiddleware(repo, default_quota=settings.weekly_quota_default)
+    mw = UserContextMiddleware(
+        repo,
+        default_quota=settings.weekly_quota_default,
+        admin_ids=settings.admin_user_id_set,
+    )
     dp.message.middleware(mw)
     dp.callback_query.middleware(mw)
     dp.include_router(start.router)
+    dp.include_router(admin.router)
     dp.include_router(menu_handlers.router)
     dp.include_router(search_handlers.router)
     dp.include_router(study_handlers.router)
@@ -286,6 +330,11 @@ async def run() -> None:
 
     await register_bot_commands(bot)
     await register_chat_menu_button(bot)
+
+    health_runner: web.AppRunner | None = None
+    health_port = parse_health_port(os.getenv("PORT"))
+    if health_port is not None:
+        health_runner = await start_health_server(health_port)
 
     try:
         await dp.start_polling(
@@ -303,6 +352,9 @@ async def run() -> None:
             singleflight=singleflight,
         )
     finally:
+        if health_runner is not None:
+            with contextlib.suppress(Exception):
+                await health_runner.cleanup()
         sweeper_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await sweeper_task

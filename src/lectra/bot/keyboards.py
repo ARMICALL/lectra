@@ -66,6 +66,13 @@ def _webapp_deeplink(base_url: str, job_id: int) -> str:
     return urlunparse(parsed._replace(query=new_query))
 
 
+HOME_BUTTON_TEXT = "🏠 برگشت به صفحه اصلی"
+
+
+def build_home_row() -> list[InlineKeyboardButton]:
+    return [InlineKeyboardButton(text=HOME_BUTTON_TEXT, callback_data=_cb("menu:home"))]
+
+
 def build_result_keyboard(
     job_id: int,
     detected_lang: str,
@@ -143,6 +150,7 @@ def build_result_keyboard(
             InlineKeyboardButton(text="📃 متن کامل (TXT)", callback_data=_cb(f"a:{job_id}:tr:txt")),
         ]
     )
+    rows.append(build_home_row())
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -168,8 +176,8 @@ def build_flashcard_keyboard(
                     InlineKeyboardButton(
                         text="🔙 بازگشت به جزوه", callback_data=_cb(f"menu:job:{job_id}:0")
                     ),
-                    InlineKeyboardButton(text="🏠 منوی اصلی", callback_data=_cb("menu:home")),
                 ],
+                build_home_row(),
             ]
         )
 
@@ -196,11 +204,9 @@ def build_flashcard_keyboard(
         rows.append(nav_row)
 
     rows.append(
-        [
-            InlineKeyboardButton(text="🔙 بازگشت به جزوه", callback_data=_cb(f"menu:job:{job_id}:0")),
-            InlineKeyboardButton(text="🏠 منوی اصلی", callback_data=_cb("menu:home")),
-        ]
+        [InlineKeyboardButton(text="🔙 بازگشت به جزوه", callback_data=_cb(f"menu:job:{job_id}:0"))]
     )
+    rows.append(build_home_row())
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -228,7 +234,8 @@ def parse_export_callback(data: str | None) -> ExportRoute | None:
 def build_chat_exit_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="🔙 بازگشت / پایان پرسش", callback_data=_cb("study:chat_exit"))]
+            [InlineKeyboardButton(text="🔙 بازگشت / پایان پرسش", callback_data=_cb("study:chat_exit"))],
+            build_home_row(),
         ]
     )
 
@@ -236,10 +243,8 @@ def build_chat_exit_keyboard() -> InlineKeyboardMarkup:
 def build_study_back_keyboard(job_id: int, page: int = 0) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                InlineKeyboardButton(text="🔙 بازگشت به جزوه", callback_data=_cb(f"menu:job:{job_id}:{page}")),
-                InlineKeyboardButton(text="🏠 منوی اصلی", callback_data=_cb("menu:home")),
-            ]
+            [InlineKeyboardButton(text="🔙 بازگشت به جزوه", callback_data=_cb(f"menu:job:{job_id}:{page}"))],
+            build_home_row(),
         ]
     )
 

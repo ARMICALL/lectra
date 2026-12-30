@@ -305,7 +305,20 @@ class Repository:
         )
 
     async def try_reserve_quota(self, telegram_id: int) -> tuple[bool, int]:
-        """Atomically reserves 1 quota unit; returns (reserved, remaining)."""
+        """Atomically reserves 1 quota unit, honoring user_quotas overrides and block flag."""
+        qo = await self.get_user_quota_override(telegram_id)
+        if qo is not None and int(qo.get("is_blocked") or 0) == 1:
+            return False, 0
+        if qo is not None and qo.get("daily_limit_override") is not None:
+            daily_limit = int(qo["daily_limit_override"])
+            if daily_limit < 0:
+                # -1 means unlimited override
+                return True, 999999
+            used_today = await self.count_user_jobs_today(telegram_id)
+            if used_today >= daily_limit:
+                return False, 0
+            return True, max(0, daily_limit - used_today - 1)
+
         await self._roll_quota_window_if_needed(telegram_id)
         cur = await self.conn.execute(
             """
@@ -1130,3 +1143,280 @@ class Repository:
             (now_iso, max(1, limit)),
         ) as cur:
             return [dict(r) for r in await cur.fetchall()]
+
+    # --- LLM Token & Cost Telemetry ---
+
+    async def record_llm_usage(
+        self,
+        *,
+        task_mode: str,
+        provider: str,
+        model_id: str,
+        input_tokens: int,
+        output_tokens: int,
+        est_cost_usd: float,
+        latency_ms: int = 0,
+        user_id: int | None = None,
+        job_id: int | None = None,
+        transcript_id: int | None = None,
+    ) -> None:
+        now = _utc_now_iso()
+        await self.conn.execute(
+            """
+            INSERT INTO llm_usage_logs (
+                user_id, job_id, transcript_id, task_mode, provider, model_id,
+                input_tokens, output_tokens, est_cost_usd, latency_ms, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user_id,
+                job_id,
+                transcript_id,
+                task_mode,
+                provider,
+                model_id,
+                max(0, int(input_tokens or 0)),
+                max(0, int(output_tokens or 0)),
+                max(0.0, float(est_cost_usd or 0.0)),
+                max(0, int(latency_ms or 0)),
+                now,
+            ),
+        )
+        await self.conn.commit()
+
+    async def get_job_usage_totals(self, job_id: int) -> dict[str, Any]:
+        async with self.conn.execute(
+            """
+            SELECT
+                COUNT(*) AS calls,
+                COALESCE(SUM(input_tokens), 0) AS in_tok,
+                COALESCE(SUM(output_tokens), 0) AS out_tok,
+                COALESCE(SUM(est_cost_usd), 0.0) AS est_cost_usd
+            FROM llm_usage_logs
+            WHERE job_id = ?
+            """,
+            (job_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        async with self.conn.execute(
+            """
+            SELECT provider, model_id
+            FROM llm_usage_logs
+            WHERE job_id = ?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (job_id,),
+        ) as cur:
+            last = await cur.fetchone()
+        return {
+            "calls": int(row["calls"]) if row else 0,
+            "in_tok": int(row["in_tok"]) if row else 0,
+            "out_tok": int(row["out_tok"]) if row else 0,
+            "est_cost_usd": float(row["est_cost_usd"]) if row else 0.0,
+            "provider": str(last["provider"]) if last else "none",
+            "model_id": str(last["model_id"]) if last else "none",
+        }
+
+    async def get_usage_report(self, *, user_id: int | None = None) -> dict[str, Any]:
+        where = "WHERE user_id = ?" if user_id is not None else ""
+        params: tuple[Any, ...] = (user_id,) if user_id is not None else ()
+        async with self.conn.execute(
+            f"""
+            SELECT
+                COUNT(*) AS total_calls,
+                COUNT(DISTINCT transcript_id) AS lectures,
+                COALESCE(SUM(input_tokens), 0) AS total_in,
+                COALESCE(SUM(output_tokens), 0) AS total_out,
+                COALESCE(SUM(est_cost_usd), 0.0) AS total_cost
+            FROM llm_usage_logs
+            {where}
+            """,
+            params,
+        ) as cur:
+            totals = await cur.fetchone()
+
+        async with self.conn.execute(
+            f"""
+            SELECT
+                provider,
+                model_id,
+                COUNT(*) AS calls,
+                COALESCE(SUM(input_tokens), 0) AS in_tok,
+                COALESCE(SUM(output_tokens), 0) AS out_tok,
+                COALESCE(SUM(est_cost_usd), 0.0) AS cost_usd
+            FROM llm_usage_logs
+            {where}
+            GROUP BY provider, model_id
+            ORDER BY cost_usd DESC, calls DESC
+            """,
+            params,
+        ) as cur:
+            by_provider = [dict(r) for r in await cur.fetchall()]
+
+        lectures = int(totals["lectures"]) if totals else 0
+        total_in = int(totals["total_in"]) if totals else 0
+        total_out = int(totals["total_out"]) if totals else 0
+        total_cost = float(totals["total_cost"]) if totals else 0.0
+        denom = lectures if lectures > 0 else 1
+        return {
+            "total_calls": int(totals["total_calls"]) if totals else 0,
+            "lectures": lectures,
+            "total_in": total_in,
+            "total_out": total_out,
+            "total_cost_usd": total_cost,
+            "avg_in_per_lecture": round(total_in / denom) if lectures > 0 else 0,
+            "avg_out_per_lecture": round(total_out / denom) if lectures > 0 else 0,
+            "avg_cost_per_lecture": (total_cost / denom) if lectures > 0 else 0.0,
+            "by_provider": by_provider,
+        }
+
+    # --- Per-User Quota Overrides & Admin Audit Queries ---
+
+    async def get_user_quota_override(self, user_id: int) -> dict[str, Any] | None:
+        async with self.conn.execute(
+            "SELECT * FROM user_quotas WHERE user_id = ?", (user_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        return dict(row) if row is not None else None
+
+    async def set_user_limit_override(
+        self, user_id: int, daily_limit_override: int | None
+    ) -> None:
+        now = _utc_now_iso()
+        await self.conn.execute(
+            """
+            INSERT INTO user_quotas (user_id, daily_limit_override, is_blocked, updated_at)
+            VALUES (?, ?, 0, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                daily_limit_override = excluded.daily_limit_override,
+                updated_at = excluded.updated_at
+            """,
+            (user_id, daily_limit_override, now),
+        )
+        await self.conn.commit()
+
+    async def set_user_blocked(self, user_id: int, is_blocked: bool) -> None:
+        now = _utc_now_iso()
+        flag = 1 if is_blocked else 0
+        await self.conn.execute(
+            """
+            INSERT INTO user_quotas (user_id, daily_limit_override, is_blocked, updated_at)
+            VALUES (?, NULL, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                is_blocked = excluded.is_blocked,
+                updated_at = excluded.updated_at
+            """,
+            (user_id, flag, now),
+        )
+        await self.conn.execute(
+            "UPDATE users SET is_banned = ?, last_seen_at = ? WHERE telegram_id = ?",
+            (flag, now, user_id),
+        )
+        await self.conn.commit()
+
+    async def count_user_jobs_today(self, user_id: int) -> int:
+        day_start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+        val = await self.fetch_scalar(
+            """
+            SELECT COUNT(*) FROM jobs
+            WHERE user_id = ? AND created_at >= ? AND state NOT IN ('CANCELLED', 'FAILED')
+            """,
+            (user_id, day_start),
+        )
+        return int(val or 0)
+
+    async def list_recent_users(self, limit: int = 10) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            """
+            SELECT
+                u.telegram_id,
+                u.username,
+                u.first_name,
+                u.last_seen_at,
+                u.is_banned,
+                q.daily_limit_override,
+                COALESCE(q.is_blocked, 0) AS is_blocked,
+                (SELECT COUNT(*) FROM jobs j WHERE j.user_id = u.telegram_id) AS job_count
+            FROM users u
+            LEFT JOIN user_quotas q ON q.user_id = u.telegram_id
+            ORDER BY u.last_seen_at DESC
+            LIMIT ?
+            """,
+            (max(1, limit),),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def list_recent_jobs_admin(self, limit: int = 12) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            """
+            SELECT
+                j.id,
+                j.user_id,
+                j.source_type,
+                j.source_label,
+                j.state,
+                j.created_at,
+                COALESCE(SUM(l.input_tokens), 0) AS in_tok,
+                COALESCE(SUM(l.output_tokens), 0) AS out_tok,
+                COALESCE(SUM(l.est_cost_usd), 0.0) AS est_cost_usd
+            FROM jobs j
+            LEFT JOIN llm_usage_logs l ON l.job_id = j.id
+            GROUP BY j.id
+            ORDER BY j.id DESC
+            LIMIT ?
+            """,
+            (max(1, limit),),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def get_usage_by_user(self, limit: int = 10) -> list[dict[str, Any]]:
+        async with self.conn.execute(
+            """
+            SELECT
+                l.user_id,
+                u.username,
+                u.first_name,
+                COUNT(*) AS calls,
+                COALESCE(SUM(l.input_tokens), 0) AS in_tok,
+                COALESCE(SUM(l.output_tokens), 0) AS out_tok,
+                COALESCE(SUM(l.est_cost_usd), 0.0) AS cost_usd
+            FROM llm_usage_logs l
+            LEFT JOIN users u ON u.telegram_id = l.user_id
+            WHERE l.user_id IS NOT NULL
+            GROUP BY l.user_id
+            ORDER BY cost_usd DESC, in_tok DESC
+            LIMIT ?
+            """,
+            (max(1, limit),),
+        ) as cur:
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def get_admin_user_inspection(self, user_id: int) -> dict[str, Any] | None:
+        user = await self.get_user(user_id)
+        if user is None:
+            return None
+        qo = await self.get_user_quota_override(user_id)
+        jobs_today = await self.count_user_jobs_today(user_id)
+        total_jobs = int(
+            await self.fetch_scalar("SELECT COUNT(*) FROM jobs WHERE user_id = ?", (user_id,)) or 0
+        )
+        usage = await self.get_usage_report(user_id=user_id)
+        async with self.conn.execute(
+            """
+            SELECT id, source_type, source_label, state, created_at
+            FROM jobs
+            WHERE user_id = ?
+            ORDER BY id DESC
+            LIMIT 5
+            """,
+            (user_id,),
+        ) as cur:
+            recent_jobs = [dict(r) for r in await cur.fetchall()]
+        return {
+            "user": user,
+            "override": qo,
+            "jobs_today": jobs_today,
+            "total_jobs": total_jobs,
+            "usage": usage,
+            "recent_jobs": recent_jobs,
+        }

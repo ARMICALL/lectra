@@ -52,6 +52,7 @@ from lectra.export.pdf_exporter import (
 from lectra.llm.context import _row_to_full_transcript
 from lectra.llm.prompts import PROMPT_VERSION
 from lectra.llm.router import LLMAllProvidersFailedError, LLMRouter
+from lectra.llm.telemetry import estimate_cost_usd
 from lectra.worker.pipeline import LecturePipeline
 from lectra.worker.queue import JobQueue
 
@@ -238,6 +239,23 @@ async def _ensure_analytical_key_points(
             input_tokens=meta.input_tokens,
             output_tokens=meta.output_tokens,
             latency_ms=meta.latency_ms,
+        )
+        cost = estimate_cost_usd(
+            meta.provider, meta.model_id, meta.input_tokens, meta.output_tokens
+        )
+        job_id = int(parse_artifact_callback(callback.data)[0]) if parse_artifact_callback(callback.data) else None
+        user_id = int(callback.from_user.id) if callback.from_user else None
+        await repo.record_llm_usage(
+            task_mode="key_points_pdf",
+            provider=meta.provider,
+            model_id=meta.model_id,
+            input_tokens=meta.input_tokens,
+            output_tokens=meta.output_tokens,
+            est_cost_usd=cost,
+            latency_ms=meta.latency_ms,
+            user_id=user_id,
+            job_id=job_id,
+            transcript_id=tid,
         )
         return kp_json
     except LLMAllProvidersFailedError:

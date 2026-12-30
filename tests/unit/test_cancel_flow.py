@@ -148,3 +148,25 @@ async def test_cancel_rejects_other_user(tmp_path: Path):
         cb.message.edit_text.assert_not_awaited()
     finally:
         await repo.close()
+
+
+def test_render_progress_text_appends_wait_notice_on_active_stages_only():
+    from lectra.bot.messages_fa import PROGRESS_WAIT_NOTICE, render_progress_text
+
+    for state in ("QUEUED", "PROCESSING_LLM"):
+        txt = render_progress_text(state)
+        assert PROGRESS_WAIT_NOTICE in txt
+
+    for state in ("RESOLVING", "NORMALIZING", "TRANSCRIBING"):
+        txt = render_progress_text(state, pct=45.0)
+        lines = txt.splitlines()
+        assert "45%" in lines[1]
+        assert lines[-1] == PROGRESS_WAIT_NOTICE
+
+    shared = render_progress_text("TRANSCRIBING", pct=40.0, detail="waiting_shared")
+    assert "40%" in shared
+    assert "پردازش هم‌زمان" in shared
+    assert shared.endswith(PROGRESS_WAIT_NOTICE)
+
+    for terminal in ("COMPLETED", "FAILED", "CANCELLED"):
+        assert PROGRESS_WAIT_NOTICE not in render_progress_text(terminal, pct=100.0)

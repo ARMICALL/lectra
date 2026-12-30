@@ -8,6 +8,8 @@ from urllib.parse import urlparse
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+DEFAULT_LLM_PROVIDER_ORDER = "groq,gemini,freemodel,avalai"
+
 
 def _parse_key_csv(raw: str) -> list[str]:
     """Splits comma-separated API keys, stripping whitespace and surrounding quotes."""
@@ -73,8 +75,9 @@ class Settings(BaseSettings):
     ytdlp_concurrent_fragments: int = Field(default=6, ge=1, le=16)
 
     # LLM Router
-    llm_provider_order: str = "freemodel,gemini,groq,openrouter,avalai"
-    llm_timeout_sec: float = 90.0
+    llm_provider_order: str = DEFAULT_LLM_PROVIDER_ORDER
+    llm_timeout_sec: float = 45.0
+    llm_max_retries: int = Field(default=1, ge=0, le=3)
     llm_max_concurrency: int = Field(default=3, ge=1, le=8)
     llm_chunk_target_tokens: int = 16000
     llm_fallback_chunk_target_tokens: int = 2000
@@ -85,21 +88,28 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.5-flash"
     gemini_fallback_model: str = "gemini-2.5-flash-lite"
+    gemini_timeout_sec: float = 30.0
     avalai_api_key: str = ""
     avalai_base_url: str = "https://api.avalai.ir/v1"
     avalai_model: str = "gpt-5.4-mini"
+    avalai_timeout_sec: float = 85.0
     avalai_use_proxy: bool = False
     groq_api_key: str = ""
     groq_model: str = "llama-3.3-70b-versatile"
+    groq_timeout_sec: float = 25.0
     openrouter_api_key: str = ""
     openrouter_model: str = "google/gemini-2.0-flash-exp:free"
+    openrouter_timeout_sec: float = 35.0
     freemodel_in_api_key: str = ""
     freemodel_base_url: str = "https://freemodel.in/v1"
     freemodel_model: str = "deepseek-v4.1-flash-1017"
     freemodel_chunk_target_tokens: int = 5500
-    freemodel_timeout_sec: float = 180.0
+    freemodel_timeout_sec: float = 35.0
     ollama_base_url: str = ""
     ollama_model: str = "qwen2.5:7b"
+    # Telemetry & Admin
+    admin_user_ids: str = "5242528945"
+    llm_pricing_json: str = ""
 
     # Export
     typst_bin: Path = Path("/usr/local/bin/typst")
@@ -148,8 +158,27 @@ class Settings(BaseSettings):
         return parsed
 
     @property
+    def admin_user_id_set(self) -> frozenset[int]:
+        ids: set[int] = set()
+        for tok in self.admin_user_ids.split(","):
+            raw = tok.strip()
+            if raw.isdigit():
+                ids.add(int(raw))
+        return frozenset(ids)
+
+    def is_admin(self, user_id: int | None) -> bool:
+        return user_id is not None and int(user_id) in self.admin_user_id_set
+
+    @property
+    def parsed_llm_pricing(self) -> dict[str, tuple[float, float]]:
+        from lectra.llm.telemetry import parse_pricing_overrides
+
+        return parse_pricing_overrides(self.llm_pricing_json)
+
+    @property
     def llm_provider_order_list(self) -> list[str]:
-        return [p.strip().lower() for p in self.llm_provider_order.split(",") if p.strip()]
+        items = [p.strip().lower() for p in self.llm_provider_order.split(",") if p.strip()]
+        return items or [p.strip().lower() for p in DEFAULT_LLM_PROVIDER_ORDER.split(",")]
 
     @property
     def max_upload_mb(self) -> int:
