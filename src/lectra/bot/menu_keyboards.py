@@ -187,13 +187,33 @@ def build_job_detail_keyboard(
                 )
             ]
         )
+    pdf_cb = f"a:{job_id}:kp:pdf" if has_llm else f"a:{job_id}:tr:pdf"
+    rows.append(
+        [
+            InlineKeyboardButton(text="📄 جزوه PDF", callback_data=_cb(pdf_cb)),
+            InlineKeyboardButton(text="📝 فایل Word", callback_data=_cb(f"export:docx:{job_id}")),
+        ]
+    )
     if has_llm:
         rows.append(
             [InlineKeyboardButton(text="📋 باز کردن خلاصه", callback_data=_cb(f"menu:sum:{job_id}:{page}"))]
         )
         rows.append(
             [
-                InlineKeyboardButton(text="📄 نکات کلیدی (PDF)", callback_data=_cb(f"a:{job_id}:kp:pdf")),
+                InlineKeyboardButton(text="⚡ تقلب‌نامه شب امتحان", callback_data=_cb(f"study:cheat:{job_id}")),
+                InlineKeyboardButton(text="🧠 آزمون تستی", callback_data=_cb(f"study:quiz:{job_id}")),
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(text="🗂 فلش‌کارت Anki", callback_data=_cb(f"export:anki:{job_id}")),
+            InlineKeyboardButton(text="💬 سوال از این جلسه", callback_data=_cb(f"study:chat:{job_id}")),
+        ]
+    )
+    if has_llm:
+        rows.append(
+            [
+                InlineKeyboardButton(text="🎯 نکات امتحانی (PDF)", callback_data=_cb(f"a:{job_id}:ex:pdf")),
                 InlineKeyboardButton(text="📘 جزوه SI (PDF)", callback_data=_cb(f"a:{job_id}:si:pdf")),
             ]
         )
@@ -208,24 +228,9 @@ def build_job_detail_keyboard(
 
     rows.append(
         [
-            InlineKeyboardButton(text="📝 متن کامل (TXT)", callback_data=_cb(f"a:{job_id}:tr:txt")),
-            InlineKeyboardButton(text="⏱ زمان‌بندی (SRT)", callback_data=_cb(f"a:{job_id}:ts:srt")),
+            InlineKeyboardButton(text="📃 متن کامل (TXT)", callback_data=_cb(f"a:{job_id}:tr:txt")),
+            InlineKeyboardButton(text="⏱ زیرنویس (SRT)", callback_data=_cb(f"a:{job_id}:ts:srt")),
         ]
-    )
-    rows.append(
-        [
-            InlineKeyboardButton(text="📄 فایل Word", callback_data=_cb(f"export:docx:{job_id}")),
-            InlineKeyboardButton(text="🃏 فلش‌کارت Anki", callback_data=_cb(f"export:anki:{job_id}")),
-        ]
-    )
-    rows.append(
-        [
-            InlineKeyboardButton(text="📝 آزمون از این جلسه", callback_data=_cb(f"study:quiz:{job_id}")),
-            InlineKeyboardButton(text="⚡ تقلب‌نامه شب امتحان", callback_data=_cb(f"study:cheat:{job_id}")),
-        ]
-    )
-    rows.append(
-        [InlineKeyboardButton(text="💬 سوال از این جلسه", callback_data=_cb(f"study:chat:{job_id}"))]
     )
     rows.append(
         [

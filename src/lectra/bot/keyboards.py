@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from urllib.parse import urlencode, urlparse, urlunparse
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
 _ARTIFACT_RE = re.compile(r"^a:(\d+):(tr|ts|fa|kp|ex|si):(txt|md|srt|pdf)$")
 _CANCEL_RE = re.compile(r"^c:(\d+)$")
@@ -40,57 +41,87 @@ def build_cancel_keyboard(job_id: int) -> InlineKeyboardMarkup:
     )
 
 
+def _webapp_deeplink(base_url: str, job_id: int) -> str:
+    parsed = urlparse(base_url.strip())
+    param = urlencode({"job": job_id})
+    new_query = f"{parsed.query}&{param}" if parsed.query else param
+    return urlunparse(parsed._replace(query=new_query))
+
+
 def build_result_keyboard(
-    job_id: int, detected_lang: str, has_llm_artifacts: bool
+    job_id: int,
+    detected_lang: str,
+    has_llm_artifacts: bool,
+    webapp_url: str = "",
 ) -> InlineKeyboardMarkup:
-    rows: list[list[InlineKeyboardButton]] = [
+    rows: list[list[InlineKeyboardButton]] = []
+    if webapp_url:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="📱 اپلیکیشن مطالعه (Study Hub)",
+                    web_app=WebAppInfo(url=_webapp_deeplink(webapp_url, job_id)),
+                )
+            ]
+        )
+    pdf_cb = f"a:{job_id}:kp:pdf" if has_llm_artifacts else f"a:{job_id}:tr:pdf"
+    rows.append(
         [
-            InlineKeyboardButton(text="متن کامل (TXT)", callback_data=_cb(f"a:{job_id}:tr:txt")),
-            InlineKeyboardButton(text="متن کامل (MD)", callback_data=_cb(f"a:{job_id}:tr:md")),
-        ],
-        [
-            InlineKeyboardButton(text="زمان‌بندی (SRT)", callback_data=_cb(f"a:{job_id}:ts:srt")),
-            InlineKeyboardButton(text="زمان‌بندی (TXT)", callback_data=_cb(f"a:{job_id}:ts:txt")),
-        ],
-    ]
+            InlineKeyboardButton(text="📄 جزوه PDF", callback_data=_cb(pdf_cb)),
+            InlineKeyboardButton(text="📝 فایل Word", callback_data=_cb(f"export:docx:{job_id}")),
+        ]
+    )
     if has_llm_artifacts:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="⚡ تقلب‌نامه شب امتحان", callback_data=_cb(f"study:cheat:{job_id}")
+                ),
+                InlineKeyboardButton(text="🧠 آزمون تستی", callback_data=_cb(f"study:quiz:{job_id}")),
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="🗂 فلش‌کارت Anki", callback_data=_cb(f"export:anki:{job_id}")
+            ),
+            InlineKeyboardButton(
+                text="💬 سوال از این جلسه", callback_data=_cb(f"study:chat:{job_id}")
+            ),
+        ]
+    )
+    if has_llm_artifacts:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🎯 نکات امتحانی (PDF)", callback_data=_cb(f"a:{job_id}:ex:pdf")
+                ),
+                InlineKeyboardButton(
+                    text="📘 جزوه SI (PDF)", callback_data=_cb(f"a:{job_id}:si:pdf")
+                ),
+            ]
+        )
         if not detected_lang.lower().startswith("fa"):
             rows.append(
                 [
-                    InlineKeyboardButton(text="ترجمه فارسی (MD)", callback_data=_cb(f"a:{job_id}:fa:md")),
-                    InlineKeyboardButton(text="ترجمه فارسی (PDF)", callback_data=_cb(f"a:{job_id}:fa:pdf")),
+                    InlineKeyboardButton(
+                        text="🌍 ترجمه فارسی (PDF)", callback_data=_cb(f"a:{job_id}:fa:pdf")
+                    )
                 ]
             )
-        rows.append(
-            [
-                InlineKeyboardButton(text="نکات کلیدی (PDF)", callback_data=_cb(f"a:{job_id}:kp:pdf")),
-                InlineKeyboardButton(text="نکات امتحانی", callback_data=_cb(f"a:{job_id}:ex:md")),
-            ]
-        )
-        rows.append(
-            [
-                InlineKeyboardButton(text="جزوه SI (MD)", callback_data=_cb(f"a:{job_id}:si:md")),
-                InlineKeyboardButton(text="جزوه SI (PDF)", callback_data=_cb(f"a:{job_id}:si:pdf")),
-            ]
-        )
     else:
         rows.append(
-            [InlineKeyboardButton(text="🔄 تلاش مجدد برای خلاصه‌سازی", callback_data=_cb(f"r:{job_id}:llm"))]
+            [
+                InlineKeyboardButton(
+                    text="🔄 تلاش مجدد برای خلاصه‌سازی", callback_data=_cb(f"r:{job_id}:llm")
+                )
+            ]
         )
     rows.append(
         [
-            InlineKeyboardButton(text="📄 فایل Word", callback_data=_cb(f"export:docx:{job_id}")),
-            InlineKeyboardButton(text="🃏 فلش‌کارت Anki", callback_data=_cb(f"export:anki:{job_id}")),
+            InlineKeyboardButton(text="📃 متن کامل (TXT)", callback_data=_cb(f"a:{job_id}:tr:txt")),
+            InlineKeyboardButton(text="⏱ زیرنویس (SRT)", callback_data=_cb(f"a:{job_id}:ts:srt")),
         ]
-    )
-    rows.append(
-        [
-            InlineKeyboardButton(text="📝 آزمون از این جلسه", callback_data=_cb(f"study:quiz:{job_id}")),
-            InlineKeyboardButton(text="⚡ تقلب‌نامه شب امتحان", callback_data=_cb(f"study:cheat:{job_id}")),
-        ]
-    )
-    rows.append(
-        [InlineKeyboardButton(text="💬 سوال از این جلسه", callback_data=_cb(f"study:chat:{job_id}"))]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -107,7 +138,7 @@ def parse_export_callback(data: str | None) -> ExportRoute | None:
 def build_chat_exit_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="❌ خروج از گفت‌وگو", callback_data=_cb("study:chat_exit"))]
+            [InlineKeyboardButton(text="🔙 بازگشت / پایان پرسش", callback_data=_cb("study:chat_exit"))]
         ]
     )
 

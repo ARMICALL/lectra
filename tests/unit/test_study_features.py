@@ -18,6 +18,7 @@ from lectra.bot.keyboards import (
 from lectra.bot.menu_keyboards import build_job_detail_keyboard
 from lectra.bot.messages_fa import format_cheat_sheet_html, format_lecture_answer_html
 from lectra.bot.study_handlers import (
+    build_qa_context,
     handle_study_callback,
     handle_study_question,
     is_active_study_question,
@@ -25,8 +26,9 @@ from lectra.bot.study_handlers import (
 from lectra.bot.study_sessions import StudySessionStore
 from lectra.db.repository import Repository
 from lectra.export.formatter import split_html_message, utf16_len
+from lectra.llm.chunker import estimate_tokens
 from lectra.llm.providers import MockLLMProvider
-from lectra.llm.router import LLMRouter
+from lectra.llm.router import LLMAllProvidersFailedError, LLMRouter
 from lectra.llm.schemas import QuizOutput, QuizQuestionOutput
 from lectra.security.rate_limit import UserCooldownLimiter
 
@@ -317,3 +319,75 @@ async def test_cross_user_ownership_rejected_on_all_study_callbacks(tmp_path: Pa
         assert sessions.get_active(202) is None
     finally:
         await repo.close()
+
+
+def test_build_qa_context_caps_tokens_and_prefers_matching_excerpts():
+    import json
+
+    segs = [
+        {
+            "id": i,
+            "paragraph_id": i,
+            "start_sec": float(i * 30),
+            "end_sec": float((i + 1) * 30),
+            "lang": "fa",
+            "text": (
+                "در این بخش الگوریتم دایکسترا برای کوتاه‌ترین مسیر گراف توضیح داده می‌شود."
+                if i == 25
+                else f"توضیح عمومی شماره {i} درباره مباحث پایه و مقدماتی کلاس دانشگاهی. " * 4
+            ),
+        }
+        for i in range(40)
+    ]
+    t_row = {
+        "plain_text": " ".join(s["text"] for s in segs),
+        "segments_json": json.dumps(segs, ensure_ascii=False),
+        "detected_lang": "fa",
+        "lang_confidence": 0.95,
+        "duration_sec": 1200.0,
+        "word_count": 1000,
+        "asr_backend": "groq-whisper",
+        "asr_model": "whisper-large-v3-turbo",
+        "processing_ms": 10,
+    }
+    kp_json = {"executive_summary_fa": "مرور گراف‌ها و مسیرهای کوتاه.", "sections": []}
+    ctx = build_qa_context(t_row, kp_json, "الگوریتم دایکسترا چطور کار می‌کند؟", max_tokens=500)
+    assert estimate_tokens(ctx.text) <= 550
+    assert "مرور گراف‌ها" in ctx.text
+    assert "دایکسترا" in ctx.text
+
+
+@pytest.mark.asyncio
+async def test_study_chat_llm_error_keeps_exit_button_and_exit_returns_home(tmp_path: Path):
+    repo = Repository(tmp_path / "lectra.db")
+    await repo.init()
+    try:
+        jid, tid = await _seed_user_and_job(
+            repo, 77, scope_owner_id=77, audio_sha="sha_err", url_hash=None
+        )
+        store = StudySessionStore()
+        store.start_session(77, jid, tid, "Test")
+        router = LLMRouter([])  # No providers -> triggers LLMAllProvidersFailedError
+        cd = UserCooldownLimiter(cooldown_sec=0.0)
+
+        msg = _make_message(77, "سوالی درباره جلسه")
+        await handle_study_question(msg, repo, router, store, cd)
+        status_msg = msg.answer.return_value
+        status_msg.edit_text.assert_awaited_once()
+        assert status_msg.edit_text.await_args.kwargs["reply_markup"] is not None
+
+        cb_exit = _make_callback(77, "study:chat_exit", chat_id=77)
+        await handle_study_callback(cb_exit, MagicMock(), repo, router, store)
+        assert store.get_active(77) is None
+        sent_kb = cb_exit.message.answer.await_args.kwargs["reply_markup"]
+        assert any(
+            btn.callback_data == "menu:new"
+            for row in sent_kb.inline_keyboard
+            for btn in row
+        )
+    finally:
+        await repo.close()
+
+
+def test_llm_all_providers_error_imported_cleanly():
+    assert issubclass(LLMAllProvidersFailedError, RuntimeError)

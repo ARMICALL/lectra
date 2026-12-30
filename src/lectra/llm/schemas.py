@@ -2,7 +2,95 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field, field_validator
+import json
+import types
+from typing import Any, Union, get_args, get_origin
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+def _unwrap_union_args(annotation: Any) -> tuple[Any, ...]:
+    origin = get_origin(annotation)
+    if origin in (Union, types.UnionType):
+        return tuple(a for a in get_args(annotation) if a is not type(None))
+    return (annotation,)
+
+
+def _expects_model_or_dict(annotation: Any) -> bool:
+    for arg in _unwrap_union_args(annotation):
+        origin = get_origin(arg)
+        if origin is dict or arg is dict:
+            return True
+        if isinstance(arg, type) and issubclass(arg, BaseModel):
+            return True
+    return False
+
+
+def _expects_list(annotation: Any) -> bool:
+    return any(get_origin(arg) is list or arg is list for arg in _unwrap_union_args(annotation))
+
+
+def _expects_nested_model_items(annotation: Any) -> bool:
+    for arg in _unwrap_union_args(annotation):
+        if get_origin(arg) is list:
+            item_args = get_args(arg)
+            if item_args and _expects_model_or_dict(item_args[0]):
+                return True
+    return False
+
+
+def _maybe_parse_json_object(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    stripped = value.strip()
+    if not (stripped.startswith("{") and stripped.endswith("}")):
+        return value
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        return value
+    return parsed if isinstance(parsed, dict) else value
+
+
+def _maybe_parse_json_array(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    stripped = value.strip()
+    if not (stripped.startswith("[") and stripped.endswith("]")):
+        return value
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        return value
+    return parsed if isinstance(parsed, list) else value
+
+
+def _coerce_list_field(value: Any, expect_object_items: bool) -> Any:
+    coerced = _maybe_parse_json_array(value)
+    if expect_object_items and isinstance(coerced, list):
+        return [_maybe_parse_json_object(item) for item in coerced]
+    return coerced
+
+
+class _CoercingBaseModel(BaseModel):
+    """Unwraps double-encoded JSON object/array strings emitted by some LLM providers."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _unwrap_stringified_json(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        for field_name, field_info in cls.model_fields.items():
+            if field_name not in out:
+                continue
+            val = out[field_name]
+            ann = field_info.annotation
+            if _expects_list(ann):
+                out[field_name] = _coerce_list_field(val, _expects_nested_model_items(ann))
+            elif _expects_model_or_dict(ann):
+                out[field_name] = _maybe_parse_json_object(val)
+        return out
 
 
 def _clamp_poll_text(value: str, max_len: int) -> str:
@@ -17,39 +105,39 @@ def _clamp_poll_text(value: str, max_len: int) -> str:
     return cleaned[: max(1, max_len - 1)].rstrip() + "…"
 
 
-class SummarySection(BaseModel):
+class SummarySection(_CoercingBaseModel):
     timestamp: str = ""
     heading: str
     bullets: list[str] = Field(default_factory=list)
 
 
-class TechnicalTerm(BaseModel):
+class TechnicalTerm(_CoercingBaseModel):
     term: str
     fa: str
     note: str = ""
 
 
-class KeyPointsOutput(BaseModel):
+class KeyPointsOutput(_CoercingBaseModel):
     title_fa: str
     executive_summary_fa: str
     sections: list[SummarySection] = Field(default_factory=list)
     technical_terms: list[TechnicalTerm] = Field(default_factory=list)
 
 
-class ExamQuestion(BaseModel):
+class ExamQuestion(_CoercingBaseModel):
     question: str
     answer_hint: str = ""
     timestamp: str = ""
 
 
-class ExamPointsOutput(BaseModel):
+class ExamPointsOutput(_CoercingBaseModel):
     title_fa: str
     high_yield_topics: list[str] = Field(default_factory=list)
     high_yield_questions: list[ExamQuestion] = Field(default_factory=list)
     formulas_or_definitions: list[str] = Field(default_factory=list)
 
 
-class SIDigestOutput(BaseModel):
+class SIDigestOutput(_CoercingBaseModel):
     title_fa: str
     core_idea_fa: str
     prerequisites: list[str] = Field(default_factory=list)
@@ -58,33 +146,33 @@ class SIDigestOutput(BaseModel):
     self_check: list[str] = Field(default_factory=list)
 
 
-class TranslatedParagraph(BaseModel):
+class TranslatedParagraph(_CoercingBaseModel):
     start_sec: float = 0.0
     end_sec: float = 0.0
     text_fa: str
 
 
-class TranslationChunkOutput(BaseModel):
+class TranslationChunkOutput(_CoercingBaseModel):
     paragraphs: list[TranslatedParagraph] = Field(default_factory=list)
 
 
-class TranslationOutput(BaseModel):
+class TranslationOutput(_CoercingBaseModel):
     title_fa: str
     paragraphs: list[TranslatedParagraph] = Field(default_factory=list)
 
 
-class CleanedTranscriptChunkOutput(BaseModel):
+class CleanedTranscriptChunkOutput(_CoercingBaseModel):
     cleaned_text: str
 
 
-class ChunkDigestOutput(BaseModel):
+class ChunkDigestOutput(_CoercingBaseModel):
     summary_fa: str
     key_points: list[str] = Field(default_factory=list)
     exam_hints: list[str] = Field(default_factory=list)
     technical_terms: list[TechnicalTerm] = Field(default_factory=list)
 
 
-class QuizQuestionOutput(BaseModel):
+class QuizQuestionOutput(_CoercingBaseModel):
     question: str
     options: list[str]
     correct_option_id: int = Field(ge=0, le=3)
@@ -114,7 +202,7 @@ class QuizQuestionOutput(BaseModel):
         return _clamp_poll_text(val, 190)
 
 
-class QuizOutput(BaseModel):
+class QuizOutput(_CoercingBaseModel):
     title_fa: str = "آزمون جلسه"
     questions: list[QuizQuestionOutput]
 
@@ -126,12 +214,12 @@ class QuizOutput(BaseModel):
         return val[:5]
 
 
-class CheatSheetComparison(BaseModel):
+class CheatSheetComparison(_CoercingBaseModel):
     topic: str
     points: list[str] = Field(default_factory=list)
 
 
-class CheatSheetOutput(BaseModel):
+class CheatSheetOutput(_CoercingBaseModel):
     title_fa: str = "تقلب‌نامه شب امتحان"
     key_definitions: list[str] = Field(default_factory=list)
     formulas: list[str] = Field(default_factory=list)
@@ -139,13 +227,13 @@ class CheatSheetOutput(BaseModel):
     comparisons: list[CheatSheetComparison] = Field(default_factory=list)
 
 
-class LectureAnswerOutput(BaseModel):
+class LectureAnswerOutput(_CoercingBaseModel):
     answer_fa: str
     covered_in_lecture: bool = True
     related_timestamps: list[str] = Field(default_factory=list)
 
 
-class AnkiCard(BaseModel):
+class AnkiCard(_CoercingBaseModel):
     front: str
     back: str
     tags: list[str] = Field(default_factory=list)
@@ -159,7 +247,7 @@ class AnkiCard(BaseModel):
         return cleaned
 
 
-class AnkiDeckOutput(BaseModel):
+class AnkiDeckOutput(_CoercingBaseModel):
     title_fa: str = "فلش‌کارت‌های جلسه"
     cards: list[AnkiCard]
 

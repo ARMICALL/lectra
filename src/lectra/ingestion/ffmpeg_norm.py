@@ -98,6 +98,8 @@ class FFmpegNormalizer:
             "error",
             "-protocol_whitelist",
             "file",
+            "-threads",
+            "0",
             "-i",
             str(input_path),
             "-vn",

@@ -13,6 +13,7 @@ from aiogram.types import BotCommand, BotCommandScopeDefault, MenuButtonCommands
 
 from lectra.asr.base import STTAdapter
 from lectra.asr.faster_whisper_adapter import FasterWhisperAdapter
+from lectra.asr.groq_whisper_adapter import AutoFallbackSTTAdapter, GroqWhisperAdapter
 from lectra.asr.tinyasr_adapter import TinyASRAdapter
 from lectra.bot import export_handlers, menu_handlers, search_handlers, study_handlers
 from lectra.bot.handlers import artifacts, ingest, start
@@ -22,6 +23,7 @@ from lectra.bot.middlewares import UserContextMiddleware
 from lectra.bot.progress import ProgressEditor
 from lectra.bot.search_handlers import SearchPromptStore
 from lectra.bot.study_sessions import StudySessionStore
+from lectra.cache.content_cache import SingleflightRegistry
 from lectra.config import Settings
 from lectra.db.repository import Repository
 from lectra.export.formatter import RLM, format_duration_fa, format_html_summary
@@ -62,13 +64,26 @@ async def register_chat_menu_button(bot: Bot) -> None:
         logger.warning("Could not set chat menu button: %s", exc)
 
 
+def _build_groq_adapter(settings: Settings) -> GroqWhisperAdapter:
+    proxy = settings.outbound_proxy_url.strip()
+    groq_proxy = (
+        proxy
+        if proxy and should_use_outbound_proxy("api.groq.com", settings.outbound_proxy_domain_tuple)
+        else ""
+    )
+    return GroqWhisperAdapter(
+        api_key=settings.groq_api_key,
+        model_name=settings.groq_whisper_model,
+        bitrate=settings.groq_whisper_bitrate,
+        max_upload_mb=settings.groq_whisper_max_mb,
+        chunk_concurrency=settings.groq_whisper_chunk_concurrency,
+        proxy_url=groq_proxy,
+    )
+
+
 def build_asr_adapter(settings: Settings) -> STTAdapter:
-    if settings.asr_backend == "faster_whisper":
-        return FasterWhisperAdapter(
-            model_size=settings.faster_whisper_model,
-            threads=settings.tinyasr_threads,
-        )
-    return TinyASRAdapter(
+    backend = settings.asr_backend.strip().lower()
+    local_tinyasr = TinyASRAdapter(
         bin_path=settings.tinyasr_bin,
         model_dir=settings.model_dir,
         asr_pack=settings.tinyasr_asr_pack,
@@ -76,6 +91,21 @@ def build_asr_adapter(settings: Settings) -> STTAdapter:
         chunk_sec=settings.tinyasr_chunk_sec,
         timeout_sec=settings.asr_timeout_sec,
     )
+    if backend == "faster_whisper":
+        return FasterWhisperAdapter(
+            model_size=settings.faster_whisper_model,
+            threads=settings.tinyasr_threads,
+        )
+    if backend in {"tinyasr", "tinyasr_cli"}:
+        return local_tinyasr
+    if backend == "groq":
+        if not settings.groq_api_key.strip():
+            logger.warning("ASR_BACKEND=groq but GROQ_API_KEY missing; using local tinyasr-cli")
+            return local_tinyasr
+        return _build_groq_adapter(settings)
+    if settings.groq_api_key.strip():
+        return AutoFallbackSTTAdapter(_build_groq_adapter(settings), local_tinyasr)
+    return local_tinyasr
 
 
 def build_bot_session(settings: Settings) -> AiohttpSession:
@@ -126,6 +156,7 @@ async def run() -> None:
         chunk_target_tokens=settings.llm_chunk_target_tokens,
         fallback_chunk_target_tokens=settings.llm_fallback_chunk_target_tokens,
         chunk_overlap_tokens=settings.llm_chunk_overlap_tokens,
+        max_concurrency=settings.llm_max_concurrency,
     )
     resolver = YtDlpResolver(
         max_duration_sec=settings.max_duration_sec,
@@ -133,12 +164,14 @@ async def run() -> None:
         outbound_proxy_url=settings.outbound_proxy_url,
         outbound_proxy_domains=settings.outbound_proxy_domain_tuple,
         allow_vpn_fake_ip=settings.allow_vpn_fake_ip,
+        concurrent_fragments=settings.ytdlp_concurrent_fragments,
     )
     normalizer = FFmpegNormalizer(
         max_duration_sec=settings.max_duration_sec,
         max_wav_size_mb=settings.max_wav_size_mb,
     )
     asr = build_asr_adapter(settings)
+    singleflight = SingleflightRegistry()
     pipeline = LecturePipeline(
         repo=repo,
         resolver=resolver,
@@ -147,6 +180,9 @@ async def run() -> None:
         llm_router=llm_router,
         tmp_root=settings.tmp_dir,
         max_concurrent_jobs=settings.effective_concurrency,
+        content_cache_enabled=settings.content_cache_enabled,
+        content_cache_version=settings.content_cache_version,
+        singleflight=singleflight,
     )
     editors: dict[int, ProgressEditor] = {}
 
@@ -188,7 +224,10 @@ async def run() -> None:
             return
 
         kb = build_result_keyboard(
-            result.job_id, result.detected_lang or "fa", result.has_llm_artifacts
+            result.job_id,
+            result.detected_lang or "fa",
+            result.has_llm_artifacts,
+            webapp_url=settings.safe_webapp_url,
         )
         if result.has_llm_artifacts and result.key_points_json is not None:
             msg_html = format_html_summary(
@@ -252,6 +291,7 @@ async def run() -> None:
             llm_router=llm_router,
             settings=settings,
             editors=editors,
+            singleflight=singleflight,
         )
     finally:
         await job_queue.stop()

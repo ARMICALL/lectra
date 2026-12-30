@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import random
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TypeVar
 from urllib.parse import urlparse
@@ -138,6 +139,7 @@ class LLMRouter:
         chunk_target_tokens: int = 16000,
         fallback_chunk_target_tokens: int = 4500,
         chunk_overlap_tokens: int = 250,
+        max_concurrency: int = 3,
     ) -> None:
         self.providers = list(providers)
         self.max_retries = max_retries
@@ -145,12 +147,14 @@ class LLMRouter:
         self.chunk_target_tokens = chunk_target_tokens
         self.fallback_chunk_target_tokens = fallback_chunk_target_tokens
         self.chunk_overlap_tokens = chunk_overlap_tokens
+        self.max_concurrency = max(1, min(8, max_concurrency))
         logger.info(
-            "LLMRouter initialized: order=%s models=%s chunk_target=%d fallback_chunk_target=%d",
+            "LLMRouter initialized: order=%s models=%s chunk_target=%d fallback_chunk_target=%d max_concurrency=%d",
             [p.name for p in self.providers],
             [p.model_id for p in self.providers],
             self.chunk_target_tokens,
             self.fallback_chunk_target_tokens,
+            self.max_concurrency,
         )
 
     def _effective_chunk_target(self, provider: LLMProvider) -> int:
@@ -243,8 +247,9 @@ class LLMRouter:
         *,
         target_tokens: int | None = None,
         providers: list[LLMProvider] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> tuple[str, list[CallMeta]]:
-        """Uses direct timestamped transcript when short, or Map-Reduce digest when long."""
+        """Uses direct timestamped transcript when short, or concurrent Map-Reduce digest when long."""
         metas: list[CallMeta] = []
         full_formatted = (
             "\n\n".join(
@@ -266,19 +271,30 @@ class LLMRouter:
         if not chunks:
             return full_formatted, metas
 
-        digest_parts: list[str] = []
-        for ch in chunks:
-            sys_p, usr_p = build_chunk_digest_prompt(
-                ch.text, transcript.detected_lang, ch.index, len(chunks), ChunkDigestOutput
-            )
-            digest, meta = await self.generate_json(
-                sys_p, usr_p, ChunkDigestOutput, providers=providers
-            )
-            metas.append(meta)
-            digest_parts.append(
-                f"[{format_hhmmss(ch.start_sec)} - {format_hhmmss(ch.end_sec)}]\n"
-                + json.dumps(digest.model_dump(), ensure_ascii=False)
-            )
+        sem = asyncio.Semaphore(self.max_concurrency)
+
+        async def _map_one(idx: int, ch) -> tuple[int, str, CallMeta]:
+            if is_cancelled is not None and is_cancelled():
+                raise asyncio.CancelledError()
+            async with sem:
+                if is_cancelled is not None and is_cancelled():
+                    raise asyncio.CancelledError()
+                sys_p, usr_p = build_chunk_digest_prompt(
+                    ch.text, transcript.detected_lang, ch.index, len(chunks), ChunkDigestOutput
+                )
+                digest, meta = await self.generate_json(
+                    sys_p, usr_p, ChunkDigestOutput, providers=providers
+                )
+                part = (
+                    f"[{format_hhmmss(ch.start_sec)} - {format_hhmmss(ch.end_sec)}]\n"
+                    + json.dumps(digest.model_dump(), ensure_ascii=False)
+                )
+                return idx, part, meta
+
+        results = await asyncio.gather(*[_map_one(i, ch) for i, ch in enumerate(chunks)])
+        results.sort(key=lambda r: r[0])
+        digest_parts = [r[1] for r in results]
+        metas = [r[2] for r in results]
         return "\n\n".join(digest_parts), metas
 
     async def _run_with_adaptive_failover(
@@ -286,10 +302,14 @@ class LLMRouter:
         transcript: TranscriptResult,
         prompt_builder,
         schema: type[T],
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> tuple[T, CallMeta]:
         """Runs large-chunk prompt on primary; re-chunks cleanly if failing over to tight-TPM fallback."""
         if not self.providers:
             raise LLMAllProvidersFailedError("No LLM providers configured")
+        if is_cancelled is not None and is_cancelled():
+            raise asyncio.CancelledError()
 
         primary = self.providers[0]
         full_formatted = (
@@ -306,7 +326,9 @@ class LLMRouter:
 
         # Fast path: single-shot or large-chunk pass on primary provider.
         if not has_fallback or est_tokens <= self.fallback_chunk_target_tokens:
-            ctx, metas = await self._prepare_context_text(transcript, target_tokens=primary_target)
+            ctx, metas = await self._prepare_context_text(
+                transcript, target_tokens=primary_target, is_cancelled=is_cancelled
+            )
             sys_p, usr_p = prompt_builder(ctx, transcript.detected_lang, schema)
             out, meta = await self.generate_json(sys_p, usr_p, schema)
             return out, _combine_meta([*metas, meta])
@@ -314,7 +336,10 @@ class LLMRouter:
         # Try primary provider with its large chunk budget first; fail over fast on 429/503.
         try:
             ctx, metas = await self._prepare_context_text(
-                transcript, target_tokens=primary_target, providers=[primary]
+                transcript,
+                target_tokens=primary_target,
+                providers=[primary],
+                is_cancelled=is_cancelled,
             )
             sys_p, usr_p = prompt_builder(ctx, transcript.detected_lang, schema)
             out, meta = await self._call_single_provider(
@@ -335,7 +360,10 @@ class LLMRouter:
             )
             fb_target = self._effective_chunk_target(next_p)
             ctx, metas = await self._prepare_context_text(
-                transcript, target_tokens=fb_target, providers=fallback_chain
+                transcript,
+                target_tokens=fb_target,
+                providers=fallback_chain,
+                is_cancelled=is_cancelled,
             )
             sys_p, usr_p = prompt_builder(ctx, transcript.detected_lang, schema)
             out, meta = await self.generate_json(
@@ -343,23 +371,42 @@ class LLMRouter:
             )
             return out, _combine_meta([*metas, meta])
 
-    async def generate_key_points(self, transcript: TranscriptResult) -> tuple[KeyPointsOutput, CallMeta]:
+    async def generate_key_points(
+        self,
+        transcript: TranscriptResult,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> tuple[KeyPointsOutput, CallMeta]:
         return await self._run_with_adaptive_failover(
-            transcript, build_key_points_prompt, KeyPointsOutput
+            transcript, build_key_points_prompt, KeyPointsOutput, is_cancelled=is_cancelled
         )
 
-    async def generate_exam_points(self, transcript: TranscriptResult) -> tuple[ExamPointsOutput, CallMeta]:
+    async def generate_exam_points(
+        self,
+        transcript: TranscriptResult,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> tuple[ExamPointsOutput, CallMeta]:
         return await self._run_with_adaptive_failover(
-            transcript, build_exam_points_prompt, ExamPointsOutput
+            transcript, build_exam_points_prompt, ExamPointsOutput, is_cancelled=is_cancelled
         )
 
-    async def generate_si_digest(self, transcript: TranscriptResult) -> tuple[SIDigestOutput, CallMeta]:
+    async def generate_si_digest(
+        self,
+        transcript: TranscriptResult,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> tuple[SIDigestOutput, CallMeta]:
         return await self._run_with_adaptive_failover(
-            transcript, build_si_digest_prompt, SIDigestOutput
+            transcript, build_si_digest_prompt, SIDigestOutput, is_cancelled=is_cancelled
         )
 
     async def generate_translation_fa(
-        self, transcript: TranscriptResult, title_fa: str
+        self,
+        transcript: TranscriptResult,
+        title_fa: str,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> tuple[TranslationOutput, CallMeta]:
         chunks = chunk_segments(
             transcript.segments,
@@ -368,15 +415,28 @@ class LLMRouter:
         )
         if not chunks:
             return TranslationOutput(title_fa=title_fa, paragraphs=[]), CallMeta("none", "none", 0, 0, 0)
+
+        sem = asyncio.Semaphore(self.max_concurrency)
+
+        async def _translate_one(idx: int, ch):
+            if is_cancelled is not None and is_cancelled():
+                raise asyncio.CancelledError()
+            async with sem:
+                if is_cancelled is not None and is_cancelled():
+                    raise asyncio.CancelledError()
+                sys_p, usr_p = build_translation_prompt(
+                    ch.text, transcript.detected_lang, TranslationChunkOutput
+                )
+                tr_chunk, meta = await self.generate_json(sys_p, usr_p, TranslationChunkOutput)
+                return idx, tr_chunk.paragraphs, meta
+
+        results = await asyncio.gather(*[_translate_one(i, ch) for i, ch in enumerate(chunks)])
+        results.sort(key=lambda r: r[0])
         paragraphs = []
         metas: list[CallMeta] = []
-        for ch in chunks:
-            sys_p, usr_p = build_translation_prompt(
-                ch.text, transcript.detected_lang, TranslationChunkOutput
-            )
-            tr_chunk, meta = await self.generate_json(sys_p, usr_p, TranslationChunkOutput)
+        for _idx, paras, meta in results:
             metas.append(meta)
-            paragraphs.extend(tr_chunk.paragraphs)
+            paragraphs.extend(paras)
         return TranslationOutput(title_fa=title_fa, paragraphs=paragraphs), _combine_meta(metas)
 
     async def generate_quiz(self, transcript: TranscriptResult) -> tuple[QuizOutput, CallMeta]:

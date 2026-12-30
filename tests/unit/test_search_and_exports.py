@@ -21,7 +21,7 @@ from lectra.bot.messages_fa import format_search_results_html
 from lectra.bot.search_handlers import SearchPromptStore, is_pending_search_query
 from lectra.db.repository import Repository, compute_l2_cache_key, sanitize_fts5_query
 from lectra.export.anki_exporter import export_anki_csv
-from lectra.export.docx_exporter import build_lecture_docx
+from lectra.export.docx_exporter import DOCX_CACHE_KIND, RTL_BASE_STYLES, build_lecture_docx
 from lectra.llm.providers import MockLLMProvider
 from lectra.llm.router import LLMRouter
 from lectra.llm.schemas import AnkiCard, AnkiDeckOutput
@@ -226,9 +226,61 @@ def test_docx_rtl_generation_and_anki_csv_bom(tmp_path: Path):
     texts = [p.text for p in doc.paragraphs]
     assert any("جزوه آزمایشی یادگیری ماشین" in t for t in texts)
     assert any("خلاصه اجرایی" in t for t in texts)
-    # Verify RTL XML flags (w:bidi & w:rtl) are present
-    assert doc.paragraphs[0]._p.pPr.find(qn("w:bidi")) is not None
-    assert doc.paragraphs[0].runs[0]._r.rPr.find(qn("w:rtl")) is not None
+
+    # Verify section properties have <w:bidi w:val="1"/>
+    for sect in doc.sections:
+        sect_bidi = sect._sectPr.find(qn("w:bidi"))
+        assert sect_bidi is not None and sect_bidi.get(qn("w:val")) == "1"
+
+    # Verify base styles carry RTL flags, right alignment, and fa-IR bidi language
+    for style_name in RTL_BASE_STYLES:
+        s_el = doc.styles[style_name].element
+        p_pr = s_el.find(qn("w:pPr"))
+        assert p_pr is not None
+        assert p_pr.find(qn("w:bidi")) is not None
+        jc = p_pr.find(qn("w:jc"))
+        assert jc is not None and jc.get(qn("w:val")) == "right"
+        r_pr = s_el.find(qn("w:rPr"))
+        assert r_pr is not None
+        lang = r_pr.find(qn("w:lang"))
+        assert lang is not None and lang.get(qn("w:bidi")) == "fa-IR"
+
+    # Verify every paragraph and run has true OOXML RTL, right alignment, szCs, and fa-IR lang
+    assert len(doc.paragraphs) >= 6
+    for p in doc.paragraphs:
+        p_pr = p._p.pPr
+        assert p_pr is not None
+        assert p_pr.find(qn("w:bidi")) is not None
+        jc = p_pr.find(qn("w:jc"))
+        assert jc is not None and jc.get(qn("w:val")) == "right"
+        for run in p.runs:
+            r_pr = run._r.rPr
+            assert r_pr is not None
+            assert r_pr.find(qn("w:rtl")) is not None
+            assert r_pr.find(qn("w:szCs")) is not None
+            r_fonts = r_pr.find(qn("w:rFonts"))
+            assert r_fonts is not None and r_fonts.get(qn("w:cs")) == "Vazirmatn"
+            lang = r_pr.find(qn("w:lang"))
+            assert lang is not None
+            assert lang.get(qn("w:val")) == "en-US"
+            assert lang.get(qn("w:bidi")) == "fa-IR"
+
+    # Heading 1 title run also carries complex-script bold (w:bCs)
+    assert doc.paragraphs[0].runs[0]._r.rPr.find(qn("w:bCs")) is not None
+
+    # Verify technical terms table has <w:bidiVisual/> and RTL cells
+    assert len(doc.tables) == 1
+    tbl = doc.tables[0]
+    assert tbl._tbl.tblPr.find(qn("w:bidiVisual")) is not None
+    for row in tbl.rows:
+        for cell in row.cells:
+            for cp in cell.paragraphs:
+                assert cp._p.pPr.find(qn("w:bidi")) is not None
+                assert cp._p.pPr.find(qn("w:jc")).get(qn("w:val")) == "right"
+                for run in cp.runs:
+                    assert run._r.rPr.find(qn("w:rtl")) is not None
+                    assert run._r.rPr.find(qn("w:lang")).get(qn("w:bidi")) == "fa-IR"
+    assert DOCX_CACHE_KIND == "summary_rtl_v2"
     out_docx.unlink()
 
     deck = AnkiDeckOutput(
@@ -286,7 +338,10 @@ async def test_export_handlers_ownership_cleanup_and_anki_cache(tmp_path: Path):
         await repo.update_job_state(jid, "COMPLETED", transcript_id=tid)
 
         tmp_export = tmp_path / "exports"
-        settings = SimpleNamespace(tmp_dir=tmp_export)
+        settings = SimpleNamespace(
+            tmp_dir=tmp_export,
+            resolved_export_cache_dir=tmp_export / "cache",
+        )
         router = LLMRouter([MockLLMProvider()])
         spy_anki = AsyncMock(wraps=router.generate_anki_cards)
         router.generate_anki_cards = spy_anki
@@ -298,11 +353,16 @@ async def test_export_handlers_ownership_cleanup_and_anki_cache(tmp_path: Path):
             cb_bad.answer.assert_awaited_once_with("دسترسی مجاز نیست.", show_alert=True)
             cb_bad.message.answer_document.assert_not_awaited()
 
-        # DOCX export sends file AND cleans up temp file even when send raises
+        # DOCX export sends file, writes to versioned RTL cache key, and cleans up temp file
         cb_doc = _make_callback(101, f"export:docx:{jid}")
         await handle_export_callback(cb_doc, repo, router, settings)
         cb_doc.message.answer_document.assert_awaited_once()
         assert list(tmp_export.glob("*.docx")) == []
+        # Verify stale legacy LTR cache key ("summary") is bypassed by new DOCX_CACHE_KIND
+        stale_path = tmp_export / "cache" / "u_101" / f"job_{jid}_summary.docx"
+        new_path = tmp_export / "cache" / "u_101" / f"job_{jid}_{DOCX_CACHE_KIND}.docx"
+        assert new_path.is_file()
+        assert not stale_path.exists()
 
         # Anki export caches in study_artifacts (miss -> hit)
         cb_a1 = _make_callback(101, f"export:anki:{jid}")

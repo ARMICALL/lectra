@@ -18,8 +18,9 @@ from lectra.bot.keyboards import (
     build_study_back_keyboard,
     parse_study_callback,
 )
-from lectra.bot.menu_keyboards import build_back_home_keyboard
+from lectra.bot.menu_keyboards import build_main_menu_keyboard
 from lectra.bot.messages_fa import (
+    MENU_HOME_TEXT,
     STUDY_CHAT_EXIT_OK,
     STUDY_CHAT_RATE_LIMITED,
     STUDY_LLM_ERROR,
@@ -35,8 +36,10 @@ from lectra.bot.messages_fa import (
     safe_job_title,
 )
 from lectra.bot.study_sessions import StudySessionStore
+from lectra.config import Settings
 from lectra.db.repository import Repository
 from lectra.export.formatter import split_html_message
+from lectra.llm.chunker import estimate_tokens
 from lectra.llm.router import LLMAllProvidersFailedError, LLMRouter
 from lectra.llm.schemas import CheatSheetOutput, QuizOutput
 from lectra.security.rate_limit import UserCooldownLimiter
@@ -45,6 +48,101 @@ logger = logging.getLogger(__name__)
 router = Router(name="study")
 
 _URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
+_WORD_RE = re.compile(r"[^\W_]{2,}", re.UNICODE)
+
+
+def _norm_token_set(text: str) -> set[str]:
+    norm = (text or "").replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ").lower()
+    return set(_WORD_RE.findall(norm))
+
+
+def build_qa_context(
+    t_row: dict,
+    kp_json: dict | None,
+    question: str,
+    *,
+    max_tokens: int = 2200,
+) -> TranscriptResult:
+    """Builds a compact, grounded Q&A context (summary + top keyword-matched excerpts)."""
+    full_tr = _row_to_transcript_result(t_row)
+    if estimate_tokens(full_tr.text) <= max_tokens:
+        return full_tr
+
+    summary_parts: list[str] = []
+    if isinstance(kp_json, dict):
+        exec_sum = str(kp_json.get("executive_summary_fa") or "").strip()
+        if exec_sum:
+            summary_parts.append(f"خلاصه جلسه: {exec_sum}")
+        for sec in (kp_json.get("sections") or [])[:10]:
+            if isinstance(sec, dict):
+                h = str(sec.get("heading") or "").strip()
+                ts = str(sec.get("timestamp") or "").strip()
+                bullets = "؛ ".join(str(b).strip() for b in (sec.get("bullets") or [])[:4] if str(b).strip())
+                if h or bullets:
+                    prefix = f"[{ts}] " if ts else ""
+                    summary_parts.append(f"{prefix}{h}: {bullets}")
+
+    selected_segs: list[TranscriptSegment] = []
+    used_tokens = 0
+    if summary_parts:
+        sum_text = "\n".join(summary_parts)
+        sum_tokens = estimate_tokens(sum_text)
+        # Keep summary budget capped so matching transcript excerpts always fit too.
+        if sum_tokens > max_tokens // 2:
+            char_cap = (max_tokens // 2) * 3
+            sum_text = sum_text[:char_cap].rstrip()
+            sum_tokens = estimate_tokens(sum_text)
+        selected_segs.append(
+            TranscriptSegment(
+                id=0,
+                paragraph_id=0,
+                start_sec=0.0,
+                end_sec=0.0,
+                lang=full_tr.detected_lang,
+                text=sum_text,
+                words=[],
+            )
+        )
+        used_tokens += sum_tokens
+
+    segs = full_tr.segments
+    q_tokens = _norm_token_set(question)
+    if segs:
+        scored: list[tuple[int, int]] = []
+        for idx, seg in enumerate(segs):
+            if not seg.text.strip():
+                continue
+            overlap = len(q_tokens & _norm_token_set(seg.text)) if q_tokens else 0
+            scored.append((overlap, idx))
+        scored.sort(key=lambda pair: (-pair[0], pair[1]))
+
+        chosen_indices: set[int] = set()
+        for _score, idx in scored:
+            for n_idx in (idx - 1, idx, idx + 1):
+                if 0 <= n_idx < len(segs) and n_idx not in chosen_indices:
+                    cand_tok = estimate_tokens(segs[n_idx].text) + 6
+                    if used_tokens + cand_tok > max_tokens:
+                        break
+                    chosen_indices.add(n_idx)
+                    used_tokens += cand_tok
+            if used_tokens >= max_tokens - 40:
+                break
+
+        for idx in sorted(chosen_indices):
+            selected_segs.append(segs[idx])
+
+    combined_text = "\n\n".join(s.text for s in selected_segs if s.text.strip())
+    return TranscriptResult(
+        text=combined_text or full_tr.text[: max_tokens * 3],
+        segments=selected_segs,
+        detected_lang=full_tr.detected_lang,
+        lang_confidence=full_tr.lang_confidence,
+        duration_sec=full_tr.duration_sec,
+        word_count=len(combined_text.split()),
+        asr_backend=full_tr.asr_backend,
+        asr_model=full_tr.asr_model,
+        processing_ms=full_tr.processing_ms,
+    )
 
 
 def is_active_study_question(
@@ -118,6 +216,7 @@ async def handle_study_callback(
     repo: Repository,
     llm_router: LLMRouter,
     study_sessions: StudySessionStore,
+    settings: Settings | None = None,
 ) -> None:
     route = parse_study_callback(callback.data)
     if route is None or callback.from_user is None:
@@ -130,10 +229,12 @@ async def handle_study_callback(
         study_sessions.end_session(user_id)
         await _safe_answer(callback)
         if isinstance(callback.message, Message):
+            webapp_url = settings.safe_webapp_url if settings is not None else ""
             await callback.message.answer(
-                STUDY_CHAT_EXIT_OK,
+                f"{STUDY_CHAT_EXIT_OK}\n\n{MENU_HOME_TEXT}",
                 parse_mode="HTML",
-                reply_markup=build_back_home_keyboard(),
+                reply_markup=build_main_menu_keyboard(webapp_url=webapp_url),
+                disable_web_page_preview=True,
             )
         return
 
@@ -308,8 +409,15 @@ async def handle_study_question(
     _job, t_row = owned
     question = message.text.strip()
     status_msg = await message.answer(STUDY_PREPARING_ANSWER, parse_mode="HTML")
+    kp_art = await repo.get_artifact_for_transcript(int(t_row["id"]), "key_points")
+    kp_json = None
+    if kp_art and kp_art.get("content_json"):
+        try:
+            kp_json = json.loads(str(kp_art["content_json"]))
+        except json.JSONDecodeError:
+            kp_json = None
     try:
-        tr = _row_to_transcript_result(t_row)
+        tr = build_qa_context(t_row, kp_json, question, max_tokens=2200)
         ans, _meta = await llm_router.answer_lecture_question(
             tr, question, list(session.turns)
         )

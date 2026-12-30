@@ -33,7 +33,9 @@ def wrap_untrusted_transcript(text: str) -> str:
 
 def _schema_instruction(schema: type[BaseModel]) -> str:
     return (
-        "Return ONLY valid JSON (no markdown fences, no prose outside JSON) matching this JSON Schema:\n"
+        "Return ONLY valid JSON (no markdown fences, no prose outside JSON; "
+        "array elements must be raw JSON objects, never quoted JSON strings) "
+        "matching this JSON Schema:\n"
         + json.dumps(schema.model_json_schema(), ensure_ascii=False)
     )
 

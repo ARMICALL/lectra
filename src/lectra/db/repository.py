@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -802,3 +803,211 @@ class Repository:
                 await self.refund_quota(int(job["user_id"]))
         await self.conn.commit()
         return stale
+
+    # --- Shared Content Cache (Copy-on-Hit Per-User Isolation) ---
+
+    async def get_content_cache(
+        self, cache_key: str, pipeline_version: str
+    ) -> dict[str, Any] | None:
+        async with self.conn.execute(
+            """
+            SELECT * FROM content_cache
+            WHERE cache_key = ? AND pipeline_version = ?
+            LIMIT 1
+            """,
+            (cache_key, pipeline_version),
+        ) as cur:
+            row = await cur.fetchone()
+            return dict(row) if row else None
+
+    async def upsert_content_cache(
+        self,
+        *,
+        cache_key: str,
+        pipeline_version: str,
+        source_title: str | None,
+        duration_sec: float,
+        language: str,
+        transcript_text: str,
+        transcript_json: str,
+        summary_json: str,
+    ) -> None:
+        now = _utc_now_iso()
+        await self.conn.execute(
+            """
+            INSERT INTO content_cache (
+                cache_key, pipeline_version, source_title, duration_sec, language,
+                transcript_text, transcript_json, summary_json, hit_count, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            ON CONFLICT(cache_key, pipeline_version) DO UPDATE SET
+                source_title = excluded.source_title,
+                duration_sec = excluded.duration_sec,
+                language = excluded.language,
+                transcript_text = excluded.transcript_text,
+                transcript_json = excluded.transcript_json,
+                summary_json = excluded.summary_json
+            """,
+            (
+                cache_key,
+                pipeline_version,
+                source_title,
+                duration_sec,
+                language,
+                transcript_text,
+                transcript_json,
+                summary_json,
+                now,
+            ),
+        )
+        await self.conn.commit()
+
+    async def record_content_cache_hit(
+        self, cache_key: str, pipeline_version: str
+    ) -> int:
+        now = _utc_now_iso()
+        await self.conn.execute(
+            """
+            UPDATE content_cache
+            SET hit_count = hit_count + 1, last_hit_at = ?
+            WHERE cache_key = ? AND pipeline_version = ?
+            """,
+            (now, cache_key, pipeline_version),
+        )
+        await self.conn.commit()
+        val = await self.fetch_scalar(
+            "SELECT hit_count FROM content_cache WHERE cache_key = ? AND pipeline_version = ?",
+            (cache_key, pipeline_version),
+        )
+        return int(val or 0)
+
+    async def clone_from_content_cache(
+        self,
+        *,
+        user_id: int,
+        chat_id: int,
+        source_type: str,
+        source_domain: str,
+        source_label: str,
+        cache_row: dict[str, Any],
+        existing_job_id: int | None = None,
+    ) -> tuple[int, int, dict[str, Any] | None, bool]:
+        """Clones shared cache entry into private per-user job, transcript, artifacts, and FTS5."""
+        from lectra.cache.content_cache import hash_copy_audio_sha
+        from lectra.export.formatter import artifact_to_markdown
+
+        cache_key = str(cache_row["cache_key"])
+        version = str(cache_row["pipeline_version"])
+        now = _utc_now_iso()
+
+        if existing_job_id is not None:
+            job_id = existing_job_id
+        else:
+            job_id = await self.create_job(
+                user_id=user_id,
+                chat_id=chat_id,
+                source_type=source_type,
+                source_domain=source_domain,
+                canonical_url_hash=None,
+                source_label=source_label,
+                quota_charged=False,
+            )
+
+        plain_text = str(cache_row.get("transcript_text") or "")
+        segments_json = str(cache_row.get("transcript_json") or "[]")
+        lang = str(cache_row.get("language") or "fa")
+        duration = float(cache_row.get("duration_sec") or 0.0)
+        title = str(cache_row.get("source_title") or source_label or f"جلسه #{job_id}")
+        copy_sha = hash_copy_audio_sha(cache_key, version, user_id, job_id)
+        word_count = len(plain_text.split())
+
+        transcript_id = await self.save_transcript(
+            audio_sha256=copy_sha,
+            scope_owner_id=user_id,
+            canonical_url_hash=None,
+            source_domain=source_domain,
+            title=title,
+            duration_sec=duration,
+            detected_lang=lang,
+            lang_confidence=1.0,
+            asr_backend="content-cache",
+            asr_model=version,
+            plain_text=plain_text,
+            segments_json=segments_json,
+            word_count=word_count,
+            processing_ms=0,
+        )
+
+        try:
+            bundle = json.loads(str(cache_row.get("summary_json") or "{}"))
+        except json.JSONDecodeError:
+            bundle = {}
+
+        kp_json: dict[str, Any] | None = None
+        has_llm = False
+        t_sha = compute_sha256_text(plain_text)
+
+        for mode in ("key_points", "exam_points", "si_digest", "translation_fa"):
+            mode_data = bundle.get(mode)
+            if not isinstance(mode_data, dict):
+                continue
+            if mode == "key_points":
+                kp_json = mode_data
+                has_llm = True
+            base_key = compute_l2_cache_key(t_sha, version, mode, "fa")
+            salted_key = compute_sha256_text(f"{base_key}:t{transcript_id}")
+            await self.save_artifact(
+                cache_key=salted_key,
+                transcript_id=transcript_id,
+                task_mode=mode,
+                prompt_version=version,
+                target_lang="fa",
+                provider="content-cache",
+                model_id=version,
+                content_md=artifact_to_markdown(mode, mode_data),
+                content_json=json.dumps(mode_data, ensure_ascii=False),
+            )
+
+        for kind in ("quiz", "cheat_sheet", "anki"):
+            study_data = bundle.get(kind)
+            if isinstance(study_data, dict):
+                await self.save_study_artifact(
+                    transcript_id, kind, json.dumps(study_data, ensure_ascii=False)
+                )
+
+        await self.conn.execute(
+            """
+            UPDATE jobs
+            SET state = 'COMPLETED', transcript_id = ?, cache_hit_level = 2,
+                quota_charged = 0, finished_at = ?, updated_at = ?
+            WHERE id = ? AND user_id = ?
+            """,
+            (transcript_id, now, now, job_id, user_id),
+        )
+        await self.conn.commit()
+        return job_id, transcript_id, kp_json, has_llm
+
+    async def delete_user_job(self, user_id: int, job_id: int) -> bool:
+        """Strictly deletes a user's job and their private cloned transcript + FTS5 entry."""
+        job = await self.get_job(job_id)
+        if job is None or int(job["user_id"]) != user_id:
+            return False
+        tid = job.get("transcript_id")
+        await self.conn.execute("DELETE FROM jobs WHERE id = ? AND user_id = ?", (job_id, user_id))
+        if tid is not None:
+            tid_i = int(tid)
+            t_row = await self.get_transcript(tid_i)
+            if t_row is not None and t_row.get("scope_owner_id") == user_id:
+                refs = await self.fetch_scalar(
+                    "SELECT COUNT(*) FROM jobs WHERE transcript_id = ?", (tid_i,)
+                )
+                if int(refs or 0) == 0:
+                    await self.conn.execute(
+                        "DELETE FROM transcripts_fts WHERE CAST(transcript_id AS INTEGER) = ?",
+                        (tid_i,),
+                    )
+                    await self.conn.execute(
+                        "DELETE FROM transcripts WHERE id = ? AND scope_owner_id = ?",
+                        (tid_i, user_id),
+                    )
+        await self.conn.commit()
+        return True

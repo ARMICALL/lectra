@@ -78,7 +78,13 @@ class JobQueue:
                     await self.pipeline.repo.cancel_job_atomic(item.job_id, item.user_id)
                     continue
                 status_cb = self._status_factory(item) if self._status_factory else None
-                task = asyncio.create_task(self.pipeline.run_job(item, on_status=status_cb))
+                task = asyncio.create_task(
+                    self.pipeline.run_job(
+                        item,
+                        on_status=status_cb,
+                        is_cancelled=lambda jid=item.job_id: self.is_cancelled(jid),
+                    )
+                )
                 self._active_tasks[item.job_id] = task
                 try:
                     result = await task

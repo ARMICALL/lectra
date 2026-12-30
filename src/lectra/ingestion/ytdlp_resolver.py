@@ -96,6 +96,7 @@ class YtDlpResolver:
         outbound_proxy_url: str = "",
         outbound_proxy_domains: tuple[str, ...] = (),
         allow_vpn_fake_ip: bool = False,
+        concurrent_fragments: int = 6,
         preflight_timeout_sec: float = 45.0,
         download_timeout_sec: float = 600.0,
     ) -> None:
@@ -104,6 +105,7 @@ class YtDlpResolver:
         self.outbound_proxy_url = outbound_proxy_url
         self.outbound_proxy_domains = outbound_proxy_domains
         self.allow_vpn_fake_ip = allow_vpn_fake_ip
+        self.concurrent_fragments = max(1, min(16, concurrent_fragments))
         self.preflight_timeout_sec = preflight_timeout_sec
         self.download_timeout_sec = download_timeout_sec
         self._aparat = AparatApiResolver(
@@ -139,6 +141,8 @@ class YtDlpResolver:
             "15",
             "--retries",
             "2",
+            "--concurrent-fragments",
+            str(self.concurrent_fragments),
             "--proxy",
             proxy_url,
         ]
@@ -174,7 +178,7 @@ class YtDlpResolver:
             "--match-filter",
             f"!is_live & duration <= {self.max_duration_sec}",
             "-f",
-            "b/best",
+            "bestaudio/best",
             "-o",
             out_tmpl,
             hls_url,

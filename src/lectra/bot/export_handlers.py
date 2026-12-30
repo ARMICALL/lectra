@@ -25,7 +25,8 @@ from lectra.bot.study_handlers import _row_to_transcript_result
 from lectra.config import Settings
 from lectra.db.repository import Repository
 from lectra.export.anki_exporter import export_anki_csv
-from lectra.export.docx_exporter import build_lecture_docx
+from lectra.export.docx_exporter import DOCX_CACHE_KIND, build_lecture_docx
+from lectra.export.file_cache import ExportFileCache
 from lectra.export.formatter import format_duration_fa
 from lectra.llm.router import LLMAllProvidersFailedError, LLMRouter
 from lectra.llm.schemas import AnkiDeckOutput
@@ -92,6 +93,15 @@ async def _handle_docx_export(
     status_msg = await msg.answer(EXPORT_PREPARING_DOCX, parse_mode="HTML")
     doc_path = None
     try:
+        user_id = int(job["user_id"])
+        cache = ExportFileCache(settings.resolved_export_cache_dir)
+        cached_docx = cache.get(user_id, job_id, DOCX_CACHE_KIND, "docx")
+        if cached_docx is not None:
+            await msg.answer_document(
+                BufferedInputFile(cached_docx, filename=f"lectra_{job_id}.docx")
+            )
+            return
+
         art = await repo.get_artifact_for_transcript(int(t_row["id"]), "key_points")
         kp_json = json.loads(art["content_json"]) if (art and art.get("content_json")) else None
         title = safe_job_title(
@@ -111,6 +121,7 @@ async def _handle_docx_export(
             key_points_json=kp_json,
             plain_text=str(t_row.get("plain_text") or ""),
         )
+        cache.put(user_id, job_id, DOCX_CACHE_KIND, "docx", doc_path.read_bytes())
         await msg.answer_document(
             FSInputFile(str(doc_path), filename=f"lectra_{job_id}.docx")
         )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +13,7 @@ from typing import Any, Protocol
 from urllib.parse import urlparse
 
 from lectra.asr.base import STTAdapter, TranscriptResult, TranscriptSegment
+from lectra.cache.content_cache import SingleflightRegistry
 from lectra.db.repository import Repository, compute_l2_cache_key
 from lectra.export.formatter import artifact_to_markdown
 from lectra.ingestion.models import IngestionError, ResolvedMedia
@@ -49,6 +51,8 @@ class PipelineJobInput:
     is_public_url: bool = True
     upload_fetcher: Callable[[Path], Awaitable[ResolvedMedia]] | None = None
     title_hint: str | None = None
+    content_cache_key: str | None = None
+    singleflight_future: asyncio.Future[bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -62,6 +66,15 @@ class PipelineJobResult:
     has_llm_artifacts: bool
     key_points_json: dict[str, Any] | None
     error_code: str | None = None
+
+
+@dataclass
+class StageTimings:
+    download_s: float = 0.0
+    ffmpeg_s: float = 0.0
+    asr_s: float = 0.0
+    llm_s: float = 0.0
+    backend: str = "cache"
 
 
 def _row_to_transcript_result(row: dict[str, Any]) -> TranscriptResult:
@@ -91,6 +104,9 @@ class LecturePipeline:
         llm_router: LLMRouter,
         tmp_root: Path,
         max_concurrent_jobs: int = 1,
+        content_cache_enabled: bool = True,
+        content_cache_version: str = "v1",
+        singleflight: SingleflightRegistry | None = None,
     ) -> None:
         self.repo = repo
         self.resolver = resolver
@@ -98,6 +114,9 @@ class LecturePipeline:
         self.asr = asr
         self.llm_router = llm_router
         self.tmp_root = Path(tmp_root)
+        self.content_cache_enabled = content_cache_enabled
+        self.content_cache_version = content_cache_version
+        self.singleflight = singleflight
         self._sem = asyncio.Semaphore(max(1, max_concurrent_jobs))
         self._inflight_urls: dict[str, asyncio.Future[int]] = {}
         self._inflight_lock = asyncio.Lock()
@@ -155,6 +174,7 @@ class LecturePipeline:
         self,
         item: PipelineJobInput,
         on_status: StatusCallback | None,
+        timings: StageTimings | None = None,
     ) -> tuple[int, bool]:
         """Runs resolve -> normalize -> ASR inside semaphore + guaranteed temp cleanup.
 
@@ -169,6 +189,7 @@ class LecturePipeline:
                 await self.repo.update_job_state(item.job_id, "RESOLVING")
                 await self._emit(on_status, "RESOLVING", 5.0)
 
+                t_dl = time.monotonic()
                 if item.source_type == "url":
                     assert item.url is not None
                     media = await self.resolver.resolve_and_download(item.url, job_dir)
@@ -176,12 +197,17 @@ class LecturePipeline:
                     assert item.upload_fetcher is not None
                     media = await item.upload_fetcher(job_dir)
                     await self.repo.clear_telegram_file_id(item.job_id)
+                if timings is not None:
+                    timings.download_s = time.monotonic() - t_dl
 
                 raw_path = media.local_path
 
                 await self.repo.update_job_state(item.job_id, "NORMALIZING")
                 await self._emit(on_status, "NORMALIZING", 25.0)
+                t_ff = time.monotonic()
                 duration_sec = await self.normalizer.normalize_to_wav(raw_path, wav_path)
+                if timings is not None:
+                    timings.ffmpeg_s = time.monotonic() - t_ff
 
                 # Delete raw media immediately BEFORE ASR starts to halve peak disk usage.
                 if raw_path is not None and raw_path.exists():
@@ -206,7 +232,11 @@ class LecturePipeline:
                     mapped = 35.0 + (max(0.0, min(100.0, pct)) * 0.45)
                     await self._emit(on_status, "TRANSCRIBING", mapped)
 
+                t_asr = time.monotonic()
                 result = await self.asr.transcribe(wav_path, on_progress=_asr_prog)
+                if timings is not None:
+                    timings.asr_s = time.monotonic() - t_asr
+                    timings.backend = result.asr_backend
                 wav_path.unlink(missing_ok=True)
 
                 effective_duration = result.duration_sec or duration_sec
@@ -237,6 +267,7 @@ class LecturePipeline:
         self,
         item: PipelineJobInput,
         on_status: StatusCallback | None,
+        timings: StageTimings | None = None,
     ) -> tuple[int, int]:
         """Returns (transcript_id, cache_hit_level 0|1)."""
         # 1) Direct L1 public canonical URL lookup
@@ -248,7 +279,7 @@ class LecturePipeline:
                 return int(hit["id"]), 1
 
         if not (item.is_public_url and item.canonical_url_hash):
-            tid, was_hit = await self._produce_transcript_for_job(item, on_status)
+            tid, was_hit = await self._produce_transcript_for_job(item, on_status, timings=timings)
             return tid, (1 if was_hit else 0)
 
         key = item.canonical_url_hash
@@ -266,7 +297,7 @@ class LecturePipeline:
             return tid, 1
 
         try:
-            tid, was_hit = await self._produce_transcript_for_job(item, on_status)
+            tid, was_hit = await self._produce_transcript_for_job(item, on_status, timings=timings)
             if not fut.done():
                 fut.set_result(tid)
             return tid, (1 if was_hit else 0)
@@ -283,7 +314,10 @@ class LecturePipeline:
                     self._inflight_urls.pop(key, None)
 
     async def generate_llm_artifacts(
-        self, transcript_id: int
+        self,
+        transcript_id: int,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> tuple[bool, int, dict[str, Any] | None]:
         """Generates missing L2-cached LLM artifacts. Returns (ok, cache_hit_level, key_points_json)."""
         row = await self.repo.get_transcript(transcript_id)
@@ -302,7 +336,7 @@ class LecturePipeline:
             key_points_json = json.loads(kp_row["content_json"]) if kp_row.get("content_json") else None
         else:
             all_hit = False
-            kp, meta = await self.llm_router.generate_key_points(tr)
+            kp, meta = await self.llm_router.generate_key_points(tr, is_cancelled=is_cancelled)
             key_points_json = kp.model_dump()
             await self.repo.save_artifact(
                 cache_key=kp_key,
@@ -323,7 +357,7 @@ class LecturePipeline:
         ex_key = compute_l2_cache_key(t_sha, PROMPT_VERSION, "exam_points", "fa")
         if not await self.repo.find_artifact(ex_key):
             all_hit = False
-            ex, meta = await self.llm_router.generate_exam_points(tr)
+            ex, meta = await self.llm_router.generate_exam_points(tr, is_cancelled=is_cancelled)
             ex_json = ex.model_dump()
             await self.repo.save_artifact(
                 cache_key=ex_key,
@@ -344,7 +378,7 @@ class LecturePipeline:
         si_key = compute_l2_cache_key(t_sha, PROMPT_VERSION, "si_digest", "fa")
         if not await self.repo.find_artifact(si_key):
             all_hit = False
-            si, meta = await self.llm_router.generate_si_digest(tr)
+            si, meta = await self.llm_router.generate_si_digest(tr, is_cancelled=is_cancelled)
             si_json = si.model_dump()
             await self.repo.save_artifact(
                 cache_key=si_key,
@@ -367,7 +401,9 @@ class LecturePipeline:
             if not await self.repo.find_artifact(fa_key):
                 all_hit = False
                 title_fa = (key_points_json or {}).get("title_fa", row.get("title") or "ترجمه جلسه")
-                tr_fa, meta = await self.llm_router.generate_translation_fa(tr, title_fa)
+                tr_fa, meta = await self.llm_router.generate_translation_fa(
+                    tr, title_fa, is_cancelled=is_cancelled
+                )
                 tr_fa_json = tr_fa.model_dump()
                 await self.repo.save_artifact(
                     cache_key=fa_key,
@@ -386,18 +422,93 @@ class LecturePipeline:
 
         return True, (2 if all_hit else 0), key_points_json
 
+    async def _populate_content_cache(
+        self, cache_key: str, transcript_id: int
+    ) -> bool:
+        t_row = await self.repo.get_transcript(transcript_id)
+        if t_row is None:
+            return False
+        bundle: dict[str, Any] = {}
+        for mode in ("key_points", "exam_points", "si_digest", "translation_fa"):
+            art = await self.repo.get_artifact_for_transcript(transcript_id, mode)
+            if art and art.get("content_json"):
+                try:
+                    bundle[mode] = json.loads(str(art["content_json"]))
+                except json.JSONDecodeError:
+                    pass
+        study_map = await self.repo.get_study_artifacts_map(transcript_id)
+        for kind, raw in study_map.items():
+            try:
+                bundle[kind] = json.loads(raw)
+            except json.JSONDecodeError:
+                pass
+        if "key_points" not in bundle:
+            return False
+        title = str((bundle.get("key_points") or {}).get("title_fa") or t_row.get("title") or "")
+        await self.repo.upsert_content_cache(
+            cache_key=cache_key,
+            pipeline_version=self.content_cache_version,
+            source_title=title,
+            duration_sec=float(t_row.get("duration_sec") or 0.0),
+            language=str(t_row.get("detected_lang") or "fa"),
+            transcript_text=str(t_row.get("plain_text") or ""),
+            transcript_json=str(t_row.get("segments_json") or "[]"),
+            summary_json=json.dumps(bundle, ensure_ascii=False),
+        )
+        return True
+
+    async def _resolve_singleflight(self, item: PipelineJobInput, populated: bool) -> None:
+        if (
+            self.singleflight is not None
+            and item.content_cache_key is not None
+            and item.singleflight_future is not None
+        ):
+            await self.singleflight.resolve(
+                (item.content_cache_key, self.content_cache_version),
+                item.singleflight_future,
+                populated=populated,
+            )
+
     async def run_job(
         self,
         item: PipelineJobInput,
         on_status: StatusCallback | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> PipelineJobResult:
+        populated_cache = False
+        try:
+            res = await self._run_job_inner(item, on_status=on_status, is_cancelled=is_cancelled)
+            if (
+                self.content_cache_enabled
+                and item.content_cache_key
+                and res.state == "COMPLETED"
+                and res.has_llm_artifacts
+                and res.transcript_id is not None
+            ):
+                populated_cache = await self._populate_content_cache(
+                    item.content_cache_key, res.transcript_id
+                )
+            return res
+        finally:
+            await self._resolve_singleflight(item, populated=populated_cache)
+
+    async def _run_job_inner(
+        self,
+        item: PipelineJobInput,
+        on_status: StatusCallback | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> PipelineJobResult:
+        t_total = time.monotonic()
+        timings = StageTimings()
         source_domain = (
             (urlparse(item.url).hostname or "unknown").lower()
             if item.source_type == "url" and item.url
             else "telegram_upload"
         )
         try:
-            transcript_id, l1_level = await self._acquire_transcript_singleflight(item, on_status)
+            transcript_id, l1_level = await self._acquire_transcript_singleflight(
+                item, on_status, timings=timings
+            )
         except asyncio.CancelledError:
             await self.repo.cancel_job_atomic(item.job_id, item.user_id)
             raise
@@ -432,7 +543,11 @@ class LecturePipeline:
         duration_sec = float(t_row["duration_sec"]) if t_row else 0.0
 
         try:
-            _ok, l2_level, kp_json = await self.generate_llm_artifacts(transcript_id)
+            t_llm = time.monotonic()
+            _ok, l2_level, kp_json = await self.generate_llm_artifacts(
+                transcript_id, is_cancelled=is_cancelled
+            )
+            timings.llm_s = time.monotonic() - t_llm
             hit_level = 2 if (l1_level > 0 and l2_level == 2) else l1_level
             await self.repo.update_job_state(
                 item.job_id,
@@ -441,6 +556,17 @@ class LecturePipeline:
                 cache_hit_level=hit_level,
             )
             await self._emit(on_status, "COMPLETED", 100.0)
+            logger.info(
+                "Job %d timings: backend=%s cache_l=%d download_s=%.2f ffmpeg_s=%.2f asr_s=%.2f llm_s=%.2f total_s=%.2f",
+                item.job_id,
+                timings.backend,
+                hit_level,
+                timings.download_s,
+                timings.ffmpeg_s,
+                timings.asr_s,
+                timings.llm_s,
+                time.monotonic() - t_total,
+            )
             return PipelineJobResult(
                 job_id=item.job_id,
                 state="COMPLETED",

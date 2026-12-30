@@ -28,6 +28,10 @@ class Settings(BaseSettings):
     )
     allow_vpn_fake_ip: bool = False
 
+    # Shared Content Cache
+    content_cache_enabled: bool = True
+    content_cache_version: str = "v1"
+
     # Storage & Limits
     database_path: Path = Path("/data/lectra.db")
     tmp_dir: Path = Path("/tmp/lectra")
@@ -43,19 +47,27 @@ class Settings(BaseSettings):
     orphan_tmp_max_age_min: int = 60
 
     # ASR
-    asr_backend: str = "tinyasr_cli"
+    asr_backend: str = "auto"
     tinyasr_bin: Path = Path("/usr/local/bin/tinyasr-cli")
     tinyasr_asr_pack: str = "en-fa.tzf"
     tinyasr_threads: int = Field(default=4, ge=1, le=16)
     tinyasr_chunk_sec: int = Field(default=30, ge=5, le=120)
     asr_timeout_sec: int = 1800
     faster_whisper_model: str = "small"
+    groq_whisper_model: str = "whisper-large-v3-turbo"
+    groq_whisper_bitrate: str = "24k"
+    groq_whisper_max_mb: int = 24
+    groq_whisper_chunk_concurrency: int = Field(default=2, ge=1, le=4)
+
+    # Media Download
+    ytdlp_concurrent_fragments: int = Field(default=6, ge=1, le=16)
 
     # LLM Router
     llm_provider_order: str = "gemini,groq,openrouter,ollama"
     llm_timeout_sec: float = 90.0
+    llm_max_concurrency: int = Field(default=3, ge=1, le=8)
     llm_chunk_target_tokens: int = 16000
-    llm_fallback_chunk_target_tokens: int = 4500
+    llm_fallback_chunk_target_tokens: int = 2000
     llm_chunk_overlap_tokens: int = 250
     gemini_api_key: str = ""
     gemini_model: str = "gemini-helium"
@@ -71,6 +83,7 @@ class Settings(BaseSettings):
     fonts_dir: Path = Path("/app/assets/fonts")
     pdf_template_path: Path = Path("/app/assets/templates/lecture_pdf.typ")
     pdf_timeout_sec: float = 30.0
+    export_cache_dir: Path | None = None
 
     # Telegram Mini App (optional)
     webapp_url: str = ""
@@ -78,6 +91,10 @@ class Settings(BaseSettings):
 
     # Logging
     log_level: str = "INFO"
+
+    @property
+    def resolved_export_cache_dir(self) -> Path:
+        return self.export_cache_dir or (self.database_path.parent / "exports_cache")
 
     @property
     def safe_webapp_url(self) -> str:

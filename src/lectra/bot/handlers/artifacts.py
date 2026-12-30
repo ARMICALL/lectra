@@ -24,6 +24,7 @@ from lectra.bot.search_handlers import SearchPromptStore
 from lectra.bot.study_sessions import StudySessionStore
 from lectra.config import Settings
 from lectra.db.repository import Repository
+from lectra.export.file_cache import ExportFileCache
 from lectra.export.formatter import (
     RLM,
     export_md,
@@ -133,7 +134,10 @@ async def handle_cancel_cb(
 
 @router.callback_query(lambda c: parse_retry_llm_callback(c.data) is not None)
 async def handle_retry_llm_cb(
-    callback: CallbackQuery, repo: Repository, pipeline: LecturePipeline
+    callback: CallbackQuery,
+    repo: Repository,
+    pipeline: LecturePipeline,
+    settings: Settings | None = None,
 ) -> None:
     job_id = parse_retry_llm_callback(callback.data)
     assert job_id is not None
@@ -157,7 +161,10 @@ async def handle_retry_llm_cb(
         duration_sec=float(t_row["duration_sec"]),
         cache_hit_level=hit_level,
     )
-    kb = build_result_keyboard(job_id, str(t_row["detected_lang"]), has_llm_artifacts=True)
+    webapp_url = settings.safe_webapp_url if settings is not None else ""
+    kb = build_result_keyboard(
+        job_id, str(t_row["detected_lang"]), has_llm_artifacts=True, webapp_url=webapp_url
+    )
     await callback.message.answer(summary_html, parse_mode="HTML", reply_markup=kb)
 
 
@@ -200,7 +207,7 @@ async def handle_artifact_cb(
                     for s in segs
                 ],
             )
-            await _send_pdf(callback, payload, f"{base_name}.pdf", settings)
+            await _send_pdf(callback, job_id, "tr", payload, f"{base_name}.pdf", settings)
         return
 
     if kind == "ts":
@@ -235,13 +242,25 @@ async def handle_artifact_cb(
             )
     elif fmt == "pdf":
         payload = artifact_to_pdf_payload(mode, content_json, meta_line=meta_line)
-        await _send_pdf(callback, payload, f"{base_name}.pdf", settings)
+        await _send_pdf(callback, job_id, kind, payload, f"{base_name}.pdf", settings)
 
 
 async def _send_pdf(
-    callback: CallbackQuery, payload: dict, filename: str, settings: Settings
+    callback: CallbackQuery,
+    job_id: int,
+    kind: str,
+    payload: dict,
+    filename: str,
+    settings: Settings,
 ) -> None:
     assert callback.message is not None
+    assert callback.from_user is not None
+    user_id = int(callback.from_user.id)
+    cache = ExportFileCache(settings.resolved_export_cache_dir)
+    cached_pdf = cache.get(user_id, job_id, kind, "pdf")
+    if cached_pdf is not None:
+        await callback.message.answer_document(BufferedInputFile(cached_pdf, filename))
+        return
     try:
         pdf_bytes = await render_pdf_with_typst(
             payload,
@@ -250,6 +269,7 @@ async def _send_pdf(
             fonts_dir=settings.fonts_dir,
             timeout_sec=settings.pdf_timeout_sec,
         )
+        cache.put(user_id, job_id, kind, "pdf", pdf_bytes)
         await callback.message.answer_document(BufferedInputFile(pdf_bytes, filename))
     except PDFExportError as exc:
         logger.warning("PDF export failed: %s", exc)
