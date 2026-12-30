@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 
 from lectra.config import Settings
 from lectra.db.repository import Repository
+from lectra.llm.context import build_study_source_transcript
 from lectra.llm.router import LLMAllProvidersFailedError, LLMRouter, build_providers_from_settings
 from lectra.security.rate_limit import UserCooldownLimiter, format_quota_reset_fa
 from lectra.webapp.auth import InitDataAuthError, TelegramWebAppUser, verify_telegram_init_data
@@ -22,7 +23,6 @@ from lectra.webapp.helpers import (
     ChatRequest,
     clean_snippet,
     format_short_date,
-    row_to_transcript_result,
     safe_json_loads,
 )
 
@@ -80,7 +80,11 @@ def create_app(
         application.state.llm_router = llm_router or LLMRouter(
             build_providers_from_settings(cfg),
             chunk_target_tokens=cfg.llm_chunk_target_tokens,
+            fallback_chunk_target_tokens=cfg.llm_fallback_chunk_target_tokens,
             chunk_overlap_tokens=cfg.llm_chunk_overlap_tokens,
+            max_concurrency=cfg.llm_max_concurrency,
+            cooldown_sec=cfg.llm_rate_limit_cooldown_sec,
+            groq_pacing_sec=cfg.llm_groq_pacing_sec,
         )
         application.state.qa_cooldown = qa_cooldown or UserCooldownLimiter(cooldown_sec=5.0)
         try:
@@ -255,7 +259,14 @@ def create_app(
             if parsed is not None:
                 return {"kind": kind, "cached": True, "data": parsed}
 
-        tr = row_to_transcript_result(t_row)
+        kp_art = await active_repo.get_artifact_for_transcript(tid, "key_points")
+        ex_art = await active_repo.get_artifact_for_transcript(tid, "exam_points")
+        tr = build_study_source_transcript(
+            t_row,
+            key_points=safe_json_loads(kp_art.get("content_json")) if kp_art else None,
+            exam_points=safe_json_loads(ex_art.get("content_json")) if ex_art else None,
+            max_tokens=1800,
+        )
         try:
             if kind == "quiz":
                 out, _meta = await router.generate_quiz(tr)
@@ -293,7 +304,15 @@ def create_app(
             )
 
         history = [(t.question, t.answer) for t in body.history[-3:]]
-        tr = row_to_transcript_result(t_row)
+        tid = int(t_row["id"])
+        kp_art = await active_repo.get_artifact_for_transcript(tid, "key_points")
+        ex_art = await active_repo.get_artifact_for_transcript(tid, "exam_points")
+        tr = build_study_source_transcript(
+            t_row,
+            key_points=safe_json_loads(kp_art.get("content_json")) if kp_art else None,
+            exam_points=safe_json_loads(ex_art.get("content_json")) if ex_art else None,
+            max_tokens=1800,
+        )
         try:
             ans, _meta = await router.answer_lecture_question(tr, body.question.strip(), history)
         except LLMAllProvidersFailedError as exc:

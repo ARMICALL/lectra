@@ -149,7 +149,7 @@ async def run() -> None:
 
     providers = build_providers_from_settings(settings)
     if not providers:
-        logger.warning("No LLM providers configured; bot will run in transcript/SRT-only mode.")
+        logger.warning("No LLM providers configured; bot will run in transcript-only mode.")
 
     llm_router = LLMRouter(
         providers,
@@ -157,6 +157,8 @@ async def run() -> None:
         fallback_chunk_target_tokens=settings.llm_fallback_chunk_target_tokens,
         chunk_overlap_tokens=settings.llm_chunk_overlap_tokens,
         max_concurrency=settings.llm_max_concurrency,
+        cooldown_sec=settings.llm_rate_limit_cooldown_sec,
+        groq_pacing_sec=settings.llm_groq_pacing_sec,
     )
     resolver = YtDlpResolver(
         max_duration_sec=settings.max_duration_sec,

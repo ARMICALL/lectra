@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import random
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TypeVar
@@ -109,6 +110,18 @@ def build_providers_from_settings(settings: Settings) -> list[LLMProvider]:
                     proxy_url=_proxy_for(base),
                 )
             )
+        elif name == "freemodel" and settings.freemodel_in_api_key.strip():
+            base = settings.freemodel_base_url.strip().rstrip("/")
+            providers.append(
+                OpenAICompatibleProvider(
+                    name="freemodel",
+                    base_url=base,
+                    api_key=settings.freemodel_in_api_key.strip(),
+                    model_id=settings.freemodel_model.strip(),
+                    timeout_sec=settings.llm_timeout_sec,
+                    proxy_url=_proxy_for(base),
+                )
+            )
         elif name == "ollama" and settings.ollama_base_url:
             base = settings.ollama_base_url.rstrip("/") + "/v1"
             providers.append(
@@ -127,6 +140,24 @@ def build_providers_from_settings(settings: Settings) -> list[LLMProvider]:
 
 
 _TIGHT_TPM_PROVIDERS = frozenset({"groq"})
+_MAX_CONCURRENCY_BY_PROVIDER = {"freemodel": 3}
+_COOLDOWN_STATUS_CODES = frozenset({402, 403})
+
+
+def _trim_text_ratio(text: str, ratio: float = 0.6) -> str:
+    """Trims text cleanly to ~ratio length at a line or word boundary."""
+    stripped = (text or "").strip()
+    target = max(120, int(len(stripped) * ratio))
+    if len(stripped) <= target:
+        return stripped
+    cut = stripped[:target]
+    nl = cut.rfind("\n")
+    if nl > int(target * 0.65):
+        return cut[:nl].rstrip()
+    sp = cut.rfind(" ")
+    if sp > int(target * 0.65):
+        return cut[:sp].rstrip()
+    return cut.rstrip()
 
 
 class LLMRouter:
@@ -137,9 +168,12 @@ class LLMRouter:
         max_retries: int = 2,
         base_delay_sec: float = 1.0,
         chunk_target_tokens: int = 16000,
-        fallback_chunk_target_tokens: int = 4500,
+        fallback_chunk_target_tokens: int = 2000,
         chunk_overlap_tokens: int = 250,
         max_concurrency: int = 3,
+        cooldown_sec: float = 60.0,
+        groq_pacing_sec: float = 0.6,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.providers = list(providers)
         self.max_retries = max_retries
@@ -148,19 +182,61 @@ class LLMRouter:
         self.fallback_chunk_target_tokens = fallback_chunk_target_tokens
         self.chunk_overlap_tokens = chunk_overlap_tokens
         self.max_concurrency = max(1, min(8, max_concurrency))
+        self.cooldown_sec = max(0.0, cooldown_sec)
+        self.groq_pacing_sec = max(0.0, groq_pacing_sec)
+        self._clock = clock
+        self._cooldown_until: dict[str, float] = {}
         logger.info(
-            "LLMRouter initialized: order=%s models=%s chunk_target=%d fallback_chunk_target=%d max_concurrency=%d",
+            "LLMRouter initialized: order=%s models=%s chunk_target=%d fallback_chunk_target=%d max_concurrency=%d cooldown_s=%.0f",
             [p.name for p in self.providers],
             [p.model_id for p in self.providers],
             self.chunk_target_tokens,
             self.fallback_chunk_target_tokens,
             self.max_concurrency,
+            self.cooldown_sec,
         )
+
+    def _is_on_cooldown(self, provider_name: str) -> bool:
+        until = self._cooldown_until.get(provider_name, 0.0)
+        if until <= 0.0:
+            return False
+        if self._clock() >= until:
+            self._cooldown_until.pop(provider_name, None)
+            return False
+        return True
+
+    def _mark_cooldown(
+        self,
+        provider_name: str,
+        retry_after_sec: float | None = None,
+        *,
+        reason: str = "429",
+    ) -> None:
+        wait = max(self.cooldown_sec, retry_after_sec or 0.0)
+        if wait > 0:
+            self._cooldown_until[provider_name] = self._clock() + wait
+            logger.warning("LLM provider %s placed on %.0fs %s cooldown", provider_name, wait, reason)
+
+    def _ordered_chain(self, providers: list[LLMProvider] | None = None) -> list[LLMProvider]:
+        base = list(providers) if providers is not None else list(self.providers)
+        healthy = [p for p in base if not self._is_on_cooldown(p.name)]
+        cooling = [p for p in base if self._is_on_cooldown(p.name)]
+        # Prefer healthy providers first; fall back to cooling ones only if all are cooling.
+        return healthy if healthy else cooling
 
     def _effective_chunk_target(self, provider: LLMProvider) -> int:
         if provider.name in _TIGHT_TPM_PROVIDERS:
             return min(self.chunk_target_tokens, self.fallback_chunk_target_tokens)
         return self.chunk_target_tokens
+
+    def _effective_concurrency(self, chain: list[LLMProvider]) -> int:
+        if chain:
+            name = chain[0].name
+            if name in _TIGHT_TPM_PROVIDERS:
+                return 1
+            if name in _MAX_CONCURRENCY_BY_PROVIDER:
+                return min(self.max_concurrency, _MAX_CONCURRENCY_BY_PROVIDER[name])
+        return self.max_concurrency
 
     async def _call_single_provider(
         self,
@@ -186,6 +262,7 @@ class LLMRouter:
                 )
             except LLMRateLimitError as exc:
                 last_err = exc
+                self._mark_cooldown(provider.name, exc.retry_after_sec)
                 if not has_fallback and attempt < self.max_retries:
                     wait = exc.retry_after_sec
                     if wait is None:
@@ -196,7 +273,9 @@ class LLMRouter:
                         await asyncio.sleep(min(wait, 30.0))
                     continue
                 raise
-            except LLMProviderError:
+            except LLMProviderError as exc:
+                if getattr(exc, "status_code", None) in _COOLDOWN_STATUS_CODES:
+                    self._mark_cooldown(provider.name, reason=f"HTTP {exc.status_code}")
                 raise
         assert last_err is not None
         raise last_err
@@ -209,7 +288,7 @@ class LLMRouter:
         *,
         providers: list[LLMProvider] | None = None,
     ) -> tuple[T, CallMeta]:
-        chain = list(providers) if providers is not None else self.providers
+        chain = self._ordered_chain(providers)
         if not chain:
             raise LLMAllProvidersFailedError("No LLM providers configured")
 
@@ -241,6 +320,39 @@ class LLMRouter:
                     )
         raise LLMAllProvidersFailedError(f"All LLM providers failed: {last_err}")
 
+    async def _call_with_413_recovery(
+        self,
+        prompt_builder,
+        context_text: str,
+        detected_lang: str,
+        schema: type[T],
+        *,
+        providers: list[LLMProvider] | None = None,
+        max_trims: int = 2,
+    ) -> tuple[T, CallMeta]:
+        """Retries with ~60% trimmed context if any provider returns HTTP 413 Payload Too Large."""
+        cur_text = context_text
+        for trim_idx in range(max_trims + 1):
+            sys_p, usr_p = prompt_builder(cur_text, detected_lang, schema)
+            try:
+                return await self.generate_json(sys_p, usr_p, schema, providers=providers)
+            except LLMAllProvidersFailedError as exc:
+                is_413 = "413" in str(exc)
+                if not is_413 or trim_idx >= max_trims:
+                    raise
+                trimmed = _trim_text_ratio(cur_text, 0.6)
+                if len(trimmed) >= len(cur_text):
+                    raise
+                logger.warning(
+                    "HTTP 413 payload too large; trimming context from %d to %d chars (attempt %d/%d)",
+                    len(cur_text),
+                    len(trimmed),
+                    trim_idx + 1,
+                    max_trims,
+                )
+                cur_text = trimmed
+        raise LLMAllProvidersFailedError("All LLM providers failed after 413 trim retries")
+
     async def _prepare_context_text(
         self,
         transcript: TranscriptResult,
@@ -249,7 +361,7 @@ class LLMRouter:
         providers: list[LLMProvider] | None = None,
         is_cancelled: Callable[[], bool] | None = None,
     ) -> tuple[str, list[CallMeta]]:
-        """Uses direct timestamped transcript when short, or concurrent Map-Reduce digest when long."""
+        """Uses direct timestamped transcript when short, or Map-Reduce digest with pacing/413 recovery."""
         metas: list[CallMeta] = []
         full_formatted = (
             "\n\n".join(
@@ -259,7 +371,10 @@ class LLMRouter:
             )
             or transcript.text
         )
-        effective_target = target_tokens or self.chunk_target_tokens
+        chain = self._ordered_chain(providers)
+        effective_target = target_tokens or (
+            self._effective_chunk_target(chain[0]) if chain else self.chunk_target_tokens
+        )
         if estimate_tokens(full_formatted) <= effective_target:
             return full_formatted, metas
 
@@ -271,27 +386,42 @@ class LLMRouter:
         if not chunks:
             return full_formatted, metas
 
-        sem = asyncio.Semaphore(self.max_concurrency)
+        eff_concurrency = self._effective_concurrency(chain)
+        is_tight = eff_concurrency == 1 and bool(chain) and chain[0].name in _TIGHT_TPM_PROVIDERS
 
-        async def _map_one(idx: int, ch) -> tuple[int, str, CallMeta]:
+        async def _digest_chunk(idx: int, ch) -> tuple[int, str, CallMeta]:
             if is_cancelled is not None and is_cancelled():
                 raise asyncio.CancelledError()
-            async with sem:
-                if is_cancelled is not None and is_cancelled():
-                    raise asyncio.CancelledError()
-                sys_p, usr_p = build_chunk_digest_prompt(
-                    ch.text, transcript.detected_lang, ch.index, len(chunks), ChunkDigestOutput
-                )
-                digest, meta = await self.generate_json(
-                    sys_p, usr_p, ChunkDigestOutput, providers=providers
-                )
-                part = (
-                    f"[{format_hhmmss(ch.start_sec)} - {format_hhmmss(ch.end_sec)}]\n"
-                    + json.dumps(digest.model_dump(), ensure_ascii=False)
-                )
-                return idx, part, meta
+            digest, meta = await self._call_with_413_recovery(
+                lambda txt, lang, sc: build_chunk_digest_prompt(
+                    txt, lang, ch.index, len(chunks), sc
+                ),
+                ch.text,
+                transcript.detected_lang,
+                ChunkDigestOutput,
+                providers=providers,
+            )
+            part = (
+                f"[{format_hhmmss(ch.start_sec)} - {format_hhmmss(ch.end_sec)}]\n"
+                + json.dumps(digest.model_dump(), ensure_ascii=False)
+            )
+            return idx, part, meta
 
-        results = await asyncio.gather(*[_map_one(i, ch) for i, ch in enumerate(chunks)])
+        if eff_concurrency == 1:
+            results: list[tuple[int, str, CallMeta]] = []
+            for i, ch in enumerate(chunks):
+                if i > 0 and is_tight and self.groq_pacing_sec > 0:
+                    await asyncio.sleep(self.groq_pacing_sec)
+                results.append(await _digest_chunk(i, ch))
+        else:
+            sem = asyncio.Semaphore(eff_concurrency)
+
+            async def _map_one(idx: int, ch) -> tuple[int, str, CallMeta]:
+                async with sem:
+                    return await _digest_chunk(idx, ch)
+
+            results = await asyncio.gather(*[_map_one(i, ch) for i, ch in enumerate(chunks)])
+
         results.sort(key=lambda r: r[0])
         digest_parts = [r[1] for r in results]
         metas = [r[2] for r in results]
@@ -305,13 +435,14 @@ class LLMRouter:
         *,
         is_cancelled: Callable[[], bool] | None = None,
     ) -> tuple[T, CallMeta]:
-        """Runs large-chunk prompt on primary; re-chunks cleanly if failing over to tight-TPM fallback."""
-        if not self.providers:
+        """Skips 429-cooled providers, runs adaptive chunking, and recovers cleanly from HTTP 413."""
+        chain = self._ordered_chain()
+        if not chain:
             raise LLMAllProvidersFailedError("No LLM providers configured")
         if is_cancelled is not None and is_cancelled():
             raise asyncio.CancelledError()
 
-        primary = self.providers[0]
+        primary = chain[0]
         full_formatted = (
             "\n\n".join(
                 f"[{format_hhmmss(s.start_sec)}] {s.text.strip()}"
@@ -321,19 +452,23 @@ class LLMRouter:
             or transcript.text
         )
         est_tokens = estimate_tokens(full_formatted)
-        has_fallback = len(self.providers) > 1
+        has_fallback = len(chain) > 1
         primary_target = self._effective_chunk_target(primary)
 
-        # Fast path: single-shot or large-chunk pass on primary provider.
+        # Fast path: single-shot or already respecting primary's tight-TPM budget.
         if not has_fallback or est_tokens <= self.fallback_chunk_target_tokens:
             ctx, metas = await self._prepare_context_text(
-                transcript, target_tokens=primary_target, is_cancelled=is_cancelled
+                transcript,
+                target_tokens=primary_target,
+                providers=chain,
+                is_cancelled=is_cancelled,
             )
-            sys_p, usr_p = prompt_builder(ctx, transcript.detected_lang, schema)
-            out, meta = await self.generate_json(sys_p, usr_p, schema)
+            out, meta = await self._call_with_413_recovery(
+                prompt_builder, ctx, transcript.detected_lang, schema, providers=chain
+            )
             return out, _combine_meta([*metas, meta])
 
-        # Try primary provider with its large chunk budget first; fail over fast on 429/503.
+        # Try primary with its large budget; fail over cleanly on 429/413/5xx.
         try:
             ctx, metas = await self._prepare_context_text(
                 transcript,
@@ -341,33 +476,32 @@ class LLMRouter:
                 providers=[primary],
                 is_cancelled=is_cancelled,
             )
-            sys_p, usr_p = prompt_builder(ctx, transcript.detected_lang, schema)
-            out, meta = await self._call_single_provider(
-                primary, sys_p, usr_p, schema, has_fallback=True
+            out, meta = await self._call_with_413_recovery(
+                prompt_builder, ctx, transcript.detected_lang, schema, providers=[primary]
             )
             return out, _combine_meta([*metas, meta])
         except (LLMProviderError, LLMAllProvidersFailedError) as exc:
-            fallback_chain = self.providers[1:]
+            fallback_chain = self._ordered_chain(chain[1:])
+            if not fallback_chain:
+                raise
             next_p = fallback_chain[0]
-            status = getattr(exc, "status_code", None)
+            fb_target = self._effective_chunk_target(next_p)
             logger.warning(
-                "LLM failover: %s (status=%s, reason=%s) -> %s (re-chunking to %d tokens)",
+                "LLM failover: %s (reason=%s) -> %s (re-chunking to %d tokens, concurrency=%d)",
                 primary.name,
-                status if status is not None else "unknown",
                 exc,
                 next_p.name,
-                self._effective_chunk_target(next_p),
+                fb_target,
+                self._effective_concurrency(fallback_chain),
             )
-            fb_target = self._effective_chunk_target(next_p)
             ctx, metas = await self._prepare_context_text(
                 transcript,
                 target_tokens=fb_target,
                 providers=fallback_chain,
                 is_cancelled=is_cancelled,
             )
-            sys_p, usr_p = prompt_builder(ctx, transcript.detected_lang, schema)
-            out, meta = await self.generate_json(
-                sys_p, usr_p, schema, providers=fallback_chain
+            out, meta = await self._call_with_413_recovery(
+                prompt_builder, ctx, transcript.detected_lang, schema, providers=fallback_chain
             )
             return out, _combine_meta([*metas, meta])
 
@@ -408,29 +542,45 @@ class LLMRouter:
         *,
         is_cancelled: Callable[[], bool] | None = None,
     ) -> tuple[TranslationOutput, CallMeta]:
+        chain = self._ordered_chain()
+        base_target = self._effective_chunk_target(chain[0]) if chain else self.fallback_chunk_target_tokens
         chunks = chunk_segments(
             transcript.segments,
-            target_tokens=max(1000, min(self.chunk_target_tokens // 2, 4500)),
+            target_tokens=max(800, min(base_target, self.fallback_chunk_target_tokens)),
             overlap_tokens=0,
         )
         if not chunks:
             return TranslationOutput(title_fa=title_fa, paragraphs=[]), CallMeta("none", "none", 0, 0, 0)
 
-        sem = asyncio.Semaphore(self.max_concurrency)
+        eff_concurrency = self._effective_concurrency(chain)
+        is_tight = eff_concurrency == 1 and bool(chain) and chain[0].name in _TIGHT_TPM_PROVIDERS
 
-        async def _translate_one(idx: int, ch):
+        async def _translate_chunk(idx: int, ch):
             if is_cancelled is not None and is_cancelled():
                 raise asyncio.CancelledError()
-            async with sem:
-                if is_cancelled is not None and is_cancelled():
-                    raise asyncio.CancelledError()
-                sys_p, usr_p = build_translation_prompt(
-                    ch.text, transcript.detected_lang, TranslationChunkOutput
-                )
-                tr_chunk, meta = await self.generate_json(sys_p, usr_p, TranslationChunkOutput)
-                return idx, tr_chunk.paragraphs, meta
+            tr_chunk, meta = await self._call_with_413_recovery(
+                build_translation_prompt,
+                ch.text,
+                transcript.detected_lang,
+                TranslationChunkOutput,
+            )
+            return idx, tr_chunk.paragraphs, meta
 
-        results = await asyncio.gather(*[_translate_one(i, ch) for i, ch in enumerate(chunks)])
+        if eff_concurrency == 1:
+            results = []
+            for i, ch in enumerate(chunks):
+                if i > 0 and is_tight and self.groq_pacing_sec > 0:
+                    await asyncio.sleep(self.groq_pacing_sec)
+                results.append(await _translate_chunk(i, ch))
+        else:
+            sem = asyncio.Semaphore(eff_concurrency)
+
+            async def _translate_one(idx: int, ch):
+                async with sem:
+                    return await _translate_chunk(idx, ch)
+
+            results = await asyncio.gather(*[_translate_one(i, ch) for i, ch in enumerate(chunks)])
+
         results.sort(key=lambda r: r[0])
         paragraphs = []
         metas: list[CallMeta] = []

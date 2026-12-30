@@ -68,7 +68,17 @@ def _maybe_parse_json_array(value: Any) -> Any:
 def _coerce_list_field(value: Any, expect_object_items: bool) -> Any:
     coerced = _maybe_parse_json_array(value)
     if expect_object_items and isinstance(coerced, list):
-        return [_maybe_parse_json_object(item) for item in coerced]
+        cleaned: list[Any] = []
+        for item in coerced:
+            if item is None:
+                continue
+            if isinstance(item, str) and not item.strip():
+                continue
+            unwrapped = _maybe_parse_json_object(item)
+            if unwrapped is None or (isinstance(unwrapped, str) and not unwrapped.strip()):
+                continue
+            cleaned.append(unwrapped)
+        return cleaned
     return coerced
 
 

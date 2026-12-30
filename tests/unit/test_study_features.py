@@ -16,20 +16,25 @@ from lectra.bot.keyboards import (
     parse_study_callback,
 )
 from lectra.bot.menu_keyboards import build_job_detail_keyboard
-from lectra.bot.messages_fa import format_cheat_sheet_html, format_lecture_answer_html
+from lectra.bot.messages_fa import (
+    format_cheat_sheet_html,
+    format_lecture_answer_html,
+    format_spoiler_review_chunks,
+)
 from lectra.bot.study_handlers import (
     build_qa_context,
+    handle_flashcard_callback,
     handle_study_callback,
     handle_study_question,
     is_active_study_question,
 )
-from lectra.bot.study_sessions import StudySessionStore
-from lectra.db.repository import Repository
+from lectra.bot.study_sessions import FlashcardProgressStore, StudySessionStore
+from lectra.db.repository import Repository, compute_l2_cache_key
 from lectra.export.formatter import split_html_message, utf16_len
 from lectra.llm.chunker import estimate_tokens
 from lectra.llm.providers import MockLLMProvider
 from lectra.llm.router import LLMAllProvidersFailedError, LLMRouter
-from lectra.llm.schemas import QuizOutput, QuizQuestionOutput
+from lectra.llm.schemas import AnkiCard, AnkiDeckOutput, QuizOutput, QuizQuestionOutput
 from lectra.security.rate_limit import UserCooldownLimiter
 
 
@@ -391,3 +396,151 @@ async def test_study_chat_llm_error_keeps_exit_button_and_exit_returns_home(tmp_
 
 def test_llm_all_providers_error_imported_cleanly():
     assert issubclass(LLMAllProvidersFailedError, RuntimeError)
+
+
+def test_spoiler_review_html_escaping_and_balanced_chunking():
+    evil = '<script>alert(1)</script> & "x"'
+    pairs = [(f"سوال {i}: {evil}", f"پاسخ {i}: {evil} " + "توضیح " * 80) for i in range(15)]
+    chunks = format_spoiler_review_chunks(evil, pairs, max_utf16=4000)
+    assert len(chunks) >= 2
+    for chunk in chunks:
+        assert utf16_len(chunk) <= 4000
+        assert "<script>" not in chunk
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in chunk
+        assert chunk.count("<tg-spoiler>") == chunk.count("</tg-spoiler>")
+        assert chunk.count("<tg-spoiler>") >= 1
+
+
+@pytest.mark.asyncio
+async def test_spoiler_review_reuses_cached_flashcards_and_exam_points_without_llm(tmp_path: Path):
+    repo = Repository(tmp_path / "lectra.db")
+    await repo.init()
+    try:
+        j1, tid1 = await _seed_user_and_job(repo, 10, scope_owner_id=10, audio_sha="s1", url_hash=None)
+        j2, tid2 = await _seed_user_and_job(repo, 10, scope_owner_id=10, audio_sha="s2", url_hash=None)
+        await repo.upsert_user(20, "other", "Other")
+
+        deck = AnkiDeckOutput(
+            title_fa="تست",
+            cards=[
+                AnkiCard(front="سوال ۱ <tag>", back="پاسخ ۱ & توضیح"),
+                AnkiCard(front="سوال ۲", back="پاسخ ۲"),
+            ],
+        )
+        await repo.save_study_artifact(tid1, "anki", deck.model_dump_json())
+
+        t2 = await repo.get_transcript(tid2)
+        ck = compute_l2_cache_key(t2["transcript_sha256"], "v1", "exam_points", "fa")
+        await repo.save_artifact(
+            cache_key=ck,
+            transcript_id=tid2,
+            task_mode="exam_points",
+            prompt_version="v1",
+            target_lang="fa",
+            provider="mock",
+            model_id="mock-1",
+            content_md="# امتحان",
+            content_json='{"title_fa":"Exam","high_yield_questions":[{"question":"پیچیدگی BFS؟","answer_hint":"O(V+E)"}]}',
+        )
+
+        router = LLMRouter([MockLLMProvider()])
+        spy_fc = AsyncMock(wraps=router.generate_anki_cards)
+        router.generate_anki_cards = spy_fc
+        sessions = StudySessionStore()
+
+        # 1) Cached flashcards -> zero LLM call + spoiler tags
+        cb1 = _make_callback(10, f"study:spoiler:{j1}", chat_id=10)
+        await handle_study_callback(cb1, MagicMock(), repo, router, sessions)
+        assert spy_fc.await_count == 0
+        sent1 = cb1.message.answer.await_args.args[0]
+        assert "<tg-spoiler>پاسخ ۱ &amp; توضیح</tg-spoiler>" in sent1
+        assert "&lt;tag&gt;" in sent1
+
+        # 2) Cached exam_points fallback -> zero LLM call
+        cb2 = _make_callback(10, f"study:spoiler:{j2}", chat_id=10)
+        await handle_study_callback(cb2, MagicMock(), repo, router, sessions)
+        assert spy_fc.await_count == 0
+        sent2 = cb2.message.answer.await_args.args[0]
+        assert "<tg-spoiler>O(V+E)</tg-spoiler>" in sent2
+
+        # 3) Cross-user denied
+        cb_bad = _make_callback(20, f"study:spoiler:{j1}", chat_id=20)
+        await handle_study_callback(cb_bad, MagicMock(), repo, router, sessions)
+        cb_bad.answer.assert_awaited_once_with("دسترسی مجاز نیست.", show_alert=True)
+        cb_bad.message.answer.assert_not_awaited()
+    finally:
+        await repo.close()
+
+
+@pytest.mark.asyncio
+async def test_in_chat_flashcard_deck_navigation_reveal_and_per_user_progress(tmp_path: Path):
+    repo = Repository(tmp_path / "lectra.db")
+    await repo.init()
+    try:
+        j1, tid = await _seed_user_and_job(repo, 1, scope_owner_id=None, audio_sha="fc_pub")
+        j2, _ = await _seed_user_and_job(repo, 2, scope_owner_id=None, audio_sha="fc_pub")
+        await repo.upsert_user(3, "intruder", "Intruder")
+
+        deck = AnkiDeckOutput(
+            title_fa="گراف‌ها",
+            cards=[
+                AnkiCard(front="BFS چیست؟", back="جستجوی سطح‌اول"),
+                AnkiCard(front="DFS چیست؟", back="جستجوی عمق‌اول"),
+            ],
+        )
+        await repo.save_study_artifact(tid, "anki", deck.model_dump_json())
+
+        router = LLMRouter([MockLLMProvider()])
+        progress = FlashcardProgressStore()
+
+        # Open card 1/2 (front only)
+        cb_open = _make_callback(1, f"fc:open:{j1}", chat_id=1)
+        await handle_flashcard_callback(cb_open, repo, router, progress)
+        open_txt = cb_open.message.answer.await_args.args[0]
+        assert "1 / 2" in open_txt
+        assert "BFS چیست؟" in open_txt
+        assert "جستجوی سطح‌اول" not in open_txt
+
+        # Reveal answer in place
+        cb_show = _make_callback(1, f"fc:show:{j1}:0", chat_id=1)
+        cb_show.message.edit_text = AsyncMock()
+        await handle_flashcard_callback(cb_show, repo, router, progress)
+        show_txt = cb_show.message.edit_text.await_args.args[0]
+        assert "جستجوی سطح‌اول" in show_txt
+
+        # Mark card 0 known -> advances to card 1/2 (index 1)
+        cb_know0 = _make_callback(1, f"fc:know:{j1}:0", chat_id=1)
+        cb_know0.message.edit_text = AsyncMock()
+        await handle_flashcard_callback(cb_know0, repo, router, progress)
+        assert "2 / 2" in cb_know0.message.edit_text.await_args.args[0]
+        assert progress.get_known(1, j1) == {0}
+        # User 2 progress is strictly isolated
+        assert progress.get_known(2, j2) == set()
+
+        # Out-of-bounds index clamps cleanly
+        cb_nav = _make_callback(1, f"fc:nav:{j1}:99", chat_id=1)
+        cb_nav.message.edit_text = AsyncMock()
+        await handle_flashcard_callback(cb_nav, repo, router, progress)
+        assert "DFS چیست؟" in cb_nav.message.edit_text.await_args.args[0]
+
+        # Mark card 1 known -> completion view
+        cb_know1 = _make_callback(1, f"fc:know:{j1}:1", chat_id=1)
+        cb_know1.message.edit_text = AsyncMock()
+        await handle_flashcard_callback(cb_know1, repo, router, progress)
+        assert "آفرین" in cb_know1.message.edit_text.await_args.args[0]
+
+        # Reset clears progress back to 1/2
+        cb_reset = _make_callback(1, f"fc:reset:{j1}", chat_id=1)
+        cb_reset.message.edit_text = AsyncMock()
+        await handle_flashcard_callback(cb_reset, repo, router, progress)
+        assert progress.get_known(1, j1) == set()
+        assert "1 / 2" in cb_reset.message.edit_text.await_args.args[0]
+
+        # Cross-user rejected on fc:* callbacks
+        cb_bad = _make_callback(3, f"fc:show:{j1}:0", chat_id=3)
+        cb_bad.message.edit_text = AsyncMock()
+        await handle_flashcard_callback(cb_bad, repo, router, progress)
+        cb_bad.answer.assert_awaited_once_with("دسترسی مجاز نیست.", show_alert=True)
+        cb_bad.message.edit_text.assert_not_awaited()
+    finally:
+        await repo.close()

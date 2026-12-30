@@ -156,7 +156,7 @@ class GeminiProvider:
 
 
 class OpenAICompatibleProvider:
-    """Async client for Groq, OpenRouter, or local Ollama OpenAI-compatible chat endpoints."""
+    """Async client for Groq, OpenRouter, FreeModel, or local Ollama OpenAI-compatible chat endpoints."""
 
     def __init__(
         self,

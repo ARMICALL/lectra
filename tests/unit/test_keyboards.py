@@ -1,12 +1,14 @@
-"""Unit tests for cleaned student-facing lecture result & detail keyboards."""
+"""Unit tests for cleaned mobile-native lecture result, detail, and flashcard keyboards."""
 
 from __future__ import annotations
 
 from lectra.bot.keyboards import (
     build_chat_exit_keyboard,
+    build_flashcard_keyboard,
     build_result_keyboard,
     parse_artifact_callback,
     parse_export_callback,
+    parse_flashcard_callback,
     parse_retry_llm_callback,
     parse_study_callback,
 )
@@ -30,6 +32,8 @@ def _assert_every_cb_routable(markup, expected_job_id: int) -> list[str]:
                 assert e.job_id == expected_job_id
             elif (s := parse_study_callback(cb)) is not None:
                 assert s.job_id in (expected_job_id, None)
+            elif (fc := parse_flashcard_callback(cb)) is not None:
+                assert fc.job_id == expected_job_id
             elif (r := parse_retry_llm_callback(cb)) is not None:
                 assert r == expected_job_id
             elif (m := parse_menu_callback(cb)) is not None:
@@ -39,7 +43,16 @@ def _assert_every_cb_routable(markup, expected_job_id: int) -> list[str]:
     return callbacks
 
 
-def test_result_keyboard_has_pdf_no_raw_md_and_webapp_deeplink():
+def _assert_no_legacy_exports(cbs: list[str], texts: list[str]) -> None:
+    forbidden_cb = (":md", ":srt", ":ts:", "anki", "apkg", "csv")
+    forbidden_text = ("MD", "SRT", "زیرنویس", "Anki", "آنکی", "apkg", "CSV")
+    for tok in forbidden_cb:
+        assert not any(tok in cb.lower() for cb in cbs), f"Forbidden callback token: {tok}"
+    for tok in forbidden_text:
+        assert not any(tok.lower() in t.lower() for t in texts), f"Forbidden label token: {tok}"
+
+
+def test_result_keyboard_has_mobile_native_study_and_no_anki_srt_md():
     kb_en = build_result_keyboard(
         job_id=9999999,
         detected_lang="en",
@@ -49,7 +62,6 @@ def test_result_keyboard_has_pdf_no_raw_md_and_webapp_deeplink():
     cbs = _assert_every_cb_routable(kb_en, 9999999)
     texts = [btn.text for row in kb_en.inline_keyboard for btn in row]
 
-    # Prominent PDF button + Mini App deep-link
     assert kb_en.inline_keyboard[0][0].web_app.url == "https://study.example.com?job=9999999"
     assert any("جزوه PDF" in t for t in texts)
     assert "a:9999999:kp:pdf" in cbs
@@ -57,15 +69,16 @@ def test_result_keyboard_has_pdf_no_raw_md_and_webapp_deeplink():
     assert "a:9999999:ex:pdf" in cbs
     assert "a:9999999:si:pdf" in cbs
     assert "export:docx:9999999" in cbs
-    assert "export:anki:9999999" in cbs
+    assert "fc:open:9999999" in cbs
+    assert "study:spoiler:9999999" in cbs
     assert "study:quiz:9999999" in cbs
     assert "study:cheat:9999999" in cbs
     assert "study:chat:9999999" in cbs
 
-    # No raw Markdown or duplicate low-value buttons
-    assert not any(":md" in cb for cb in cbs)
-    assert "a:9999999:ts:txt" not in cbs
-    assert not any("MD" in t for t in texts)
+    _assert_no_legacy_exports(cbs, texts)
+    assert parse_artifact_callback("a:42:ts:srt") is None
+    assert parse_artifact_callback("a:42:ts:txt") is None
+    assert parse_export_callback("export:anki:42") is None
 
 
 def test_hides_translation_button_for_persian_lecture():
@@ -73,23 +86,27 @@ def test_hides_translation_button_for_persian_lecture():
     cbs = _assert_every_cb_routable(kb_fa, 42)
     assert not any(":fa:" in cb for cb in cbs)
     assert "a:42:kp:pdf" in cbs
+    assert "fc:open:42" in cbs
+    assert "study:spoiler:42" in cbs
 
 
-def test_llm_unavailable_keyboard_still_offers_pdf_word_qa_and_retry():
+def test_llm_unavailable_keyboard_still_offers_native_study_and_retry():
     kb_raw = build_result_keyboard(job_id=42, detected_lang="fa", has_llm_artifacts=False)
     cbs = _assert_every_cb_routable(kb_raw, 42)
+    texts = [btn.text for row in kb_raw.inline_keyboard for btn in row]
     assert "a:42:tr:pdf" in cbs
     assert "export:docx:42" in cbs
-    assert "export:anki:42" in cbs
+    assert "fc:open:42" in cbs
+    assert "study:spoiler:42" in cbs
     assert "study:chat:42" in cbs
     assert "a:42:tr:txt" in cbs
-    assert "a:42:ts:srt" in cbs
     assert "r:42:llm" in cbs
     assert not any(":kp:" in cb for cb in cbs)
     assert not any(":si:" in cb for cb in cbs)
+    _assert_no_legacy_exports(cbs, texts)
 
 
-def test_job_detail_keyboard_matches_clean_layout_and_is_routable():
+def test_job_detail_and_flashcard_keyboards_are_clean_and_routable():
     kb_det = build_job_detail_keyboard(
         job_id=77,
         page=1,
@@ -98,8 +115,28 @@ def test_job_detail_keyboard_matches_clean_layout_and_is_routable():
         webapp_url="https://study.example.com",
     )
     cbs = _assert_every_cb_routable(kb_det, 77)
+    texts = [btn.text for row in kb_det.inline_keyboard for btn in row]
     assert "a:77:kp:pdf" in cbs
     assert "export:docx:77" in cbs
+    assert "fc:open:77" in cbs
+    assert "study:spoiler:77" in cbs
     assert "study:chat:77" in cbs
-    assert not any(":md" in cb for cb in cbs)
+    _assert_no_legacy_exports(cbs, texts)
     assert "بازگشت / پایان پرسش" in build_chat_exit_keyboard().inline_keyboard[0][0].text
+
+    kb_front = build_flashcard_keyboard(77, index=1, total=4, revealed=False, is_known=False)
+    cbs_front = _assert_every_cb_routable(kb_front, 77)
+    assert "fc:show:77:1" in cbs_front
+    assert "fc:know:77:1" in cbs_front
+    assert "fc:nav:77:0" in cbs_front
+    assert "fc:nav:77:2" in cbs_front
+
+    kb_back = build_flashcard_keyboard(77, index=0, total=4, revealed=True, is_known=True)
+    cbs_back = _assert_every_cb_routable(kb_back, 77)
+    assert "fc:hide:77:0" in cbs_back
+    assert "fc:nav:77:0" not in cbs_back
+
+    kb_done = build_flashcard_keyboard(77, index=3, total=4, revealed=False, is_known=True, all_done=True)
+    cbs_done = _assert_every_cb_routable(kb_done, 77)
+    assert "fc:reset:77" in cbs_done
+    assert "study:spoiler:77" in cbs_done

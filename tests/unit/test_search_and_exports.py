@@ -1,9 +1,7 @@
-"""Tests for FTS5 global lecture search, Word (.docx) RTL export, and Anki CSV export."""
+"""Tests for FTS5 global lecture search and Word (.docx) RTL export."""
 
 from __future__ import annotations
 
-import csv
-import io
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,11 +18,7 @@ from lectra.bot.menu_keyboards import build_search_results_keyboard, parse_menu_
 from lectra.bot.messages_fa import format_search_results_html
 from lectra.bot.search_handlers import SearchPromptStore, is_pending_search_query
 from lectra.db.repository import Repository, compute_l2_cache_key, sanitize_fts5_query
-from lectra.export.anki_exporter import export_anki_csv
 from lectra.export.docx_exporter import DOCX_CACHE_KIND, RTL_BASE_STYLES, build_lecture_docx
-from lectra.llm.providers import MockLLMProvider
-from lectra.llm.router import LLMRouter
-from lectra.llm.schemas import AnkiCard, AnkiDeckOutput
 
 
 def _make_callback(user_id: int, data: str) -> MagicMock:
@@ -208,7 +202,7 @@ def test_search_prompt_store_and_passthrough():
     assert is_pending_search_query(_make_message(2, "منقضی"), store) is False
 
 
-def test_docx_rtl_generation_and_anki_csv_bom(tmp_path: Path):
+def test_docx_rtl_generation(tmp_path: Path):
     out_docx = build_lecture_docx(
         tmp_dir=tmp_path,
         title="جزوه آزمایشی یادگیری ماشین",
@@ -283,23 +277,9 @@ def test_docx_rtl_generation_and_anki_csv_bom(tmp_path: Path):
     assert DOCX_CACHE_KIND == "summary_rtl_v2"
     out_docx.unlink()
 
-    deck = AnkiDeckOutput(
-        title_fa="تست",
-        cards=[
-            AnkiCard(front="سوال ۱؟", back="پاسخ ۱، کوتاه", tags=["AI Review", "exam,1"]),
-            AnkiCard(front="What is BFS?", back="جستجوی سطح‌اول", tags=["algo"]),
-        ],
-    )
-    csv_bytes = export_anki_csv(deck)
-    assert csv_bytes.startswith(b"\xef\xbb\xbf")
-    rows = list(csv.reader(io.StringIO(csv_bytes.decode("utf-8-sig"))))
-    assert len(rows) == 2
-    assert rows[0] == ["سوال ۱؟", "پاسخ ۱، کوتاه", "AI_Review exam_1"]
-    assert rows[1] == ["What is BFS?", "جستجوی سطح‌اول", "algo"]
-
 
 @pytest.mark.asyncio
-async def test_export_handlers_ownership_cleanup_and_anki_cache(tmp_path: Path):
+async def test_export_handlers_ownership_and_cleanup(tmp_path: Path):
     repo = Repository(tmp_path / "lectra.db")
     await repo.init()
     try:
@@ -342,20 +322,15 @@ async def test_export_handlers_ownership_cleanup_and_anki_cache(tmp_path: Path):
             tmp_dir=tmp_export,
             resolved_export_cache_dir=tmp_export / "cache",
         )
-        router = LLMRouter([MockLLMProvider()])
-        spy_anki = AsyncMock(wraps=router.generate_anki_cards)
-        router.generate_anki_cards = spy_anki
-
-        # Cross-user denial on both export callbacks
-        for bad in (f"export:docx:{jid}", f"export:anki:{jid}"):
-            cb_bad = _make_callback(202, bad)
-            await handle_export_callback(cb_bad, repo, router, settings)
-            cb_bad.answer.assert_awaited_once_with("دسترسی مجاز نیست.", show_alert=True)
-            cb_bad.message.answer_document.assert_not_awaited()
+        # Cross-user denial on DOCX export callback
+        cb_bad = _make_callback(202, f"export:docx:{jid}")
+        await handle_export_callback(cb_bad, repo, settings)
+        cb_bad.answer.assert_awaited_once_with("دسترسی مجاز نیست.", show_alert=True)
+        cb_bad.message.answer_document.assert_not_awaited()
 
         # DOCX export sends file, writes to versioned RTL cache key, and cleans up temp file
         cb_doc = _make_callback(101, f"export:docx:{jid}")
-        await handle_export_callback(cb_doc, repo, router, settings)
+        await handle_export_callback(cb_doc, repo, settings)
         cb_doc.message.answer_document.assert_awaited_once()
         assert list(tmp_export.glob("*.docx")) == []
         # Verify stale legacy LTR cache key ("summary") is bypassed by new DOCX_CACHE_KIND
@@ -364,15 +339,8 @@ async def test_export_handlers_ownership_cleanup_and_anki_cache(tmp_path: Path):
         assert new_path.is_file()
         assert not stale_path.exists()
 
-        # Anki export caches in study_artifacts (miss -> hit)
-        cb_a1 = _make_callback(101, f"export:anki:{jid}")
-        await handle_export_callback(cb_a1, repo, router, settings)
-        assert spy_anki.await_count == 1
-        cb_a2 = _make_callback(101, f"export:anki:{jid}")
-        await handle_export_callback(cb_a2, repo, router, settings)
-        assert spy_anki.await_count == 1
-
         assert parse_export_callback("export:docx:12").fmt == "docx"
+        assert parse_export_callback("export:anki:12") is None
         assert parse_export_callback("export:pdf:12") is None
     finally:
         await repo.close()

@@ -8,11 +8,13 @@ from urllib.parse import urlencode, urlparse, urlunparse
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 
-_ARTIFACT_RE = re.compile(r"^a:(\d+):(tr|ts|fa|kp|ex|si):(txt|md|srt|pdf)$")
+_ARTIFACT_RE = re.compile(r"^a:(\d+):(tr|fa|kp|ex|si):(txt|md|pdf)$")
 _CANCEL_RE = re.compile(r"^c:(\d+)$")
 _RETRY_LLM_RE = re.compile(r"^r:(\d+):llm$")
-_STUDY_JOB_RE = re.compile(r"^study:(quiz|cheat|chat):(\d{1,12})$")
-_EXPORT_RE = re.compile(r"^export:(docx|anki):(\d{1,12})$")
+_STUDY_JOB_RE = re.compile(r"^study:(quiz|cheat|chat|spoiler):(\d{1,12})$")
+_EXPORT_RE = re.compile(r"^export:(docx):(\d{1,12})$")
+_FC_SIMPLE_RE = re.compile(r"^fc:(open|reset):(\d{1,12})$")
+_FC_CARD_RE = re.compile(r"^fc:(nav|show|hide|know):(\d{1,12}):(\d{1,3})$")
 
 
 @dataclass(frozen=True)
@@ -25,6 +27,13 @@ class StudyRoute:
 class ExportRoute:
     fmt: str
     job_id: int
+
+
+@dataclass(frozen=True)
+class FlashcardRoute:
+    action: str
+    job_id: int
+    index: int = 0
 
 
 def _cb(data: str) -> str:
@@ -82,9 +91,12 @@ def build_result_keyboard(
         )
     rows.append(
         [
-            InlineKeyboardButton(
-                text="🗂 فلش‌کارت Anki", callback_data=_cb(f"export:anki:{job_id}")
-            ),
+            InlineKeyboardButton(text="🗂 فلش‌کارت", callback_data=_cb(f"fc:open:{job_id}")),
+            InlineKeyboardButton(text="👁 مرور سریع", callback_data=_cb(f"study:spoiler:{job_id}")),
+        ]
+    )
+    rows.append(
+        [
             InlineKeyboardButton(
                 text="💬 سوال از این جلسه", callback_data=_cb(f"study:chat:{job_id}")
             ),
@@ -120,10 +132,79 @@ def build_result_keyboard(
     rows.append(
         [
             InlineKeyboardButton(text="📃 متن کامل (TXT)", callback_data=_cb(f"a:{job_id}:tr:txt")),
-            InlineKeyboardButton(text="⏱ زیرنویس (SRT)", callback_data=_cb(f"a:{job_id}:ts:srt")),
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_flashcard_keyboard(
+    job_id: int,
+    index: int,
+    total: int,
+    *,
+    revealed: bool,
+    is_known: bool,
+    all_done: bool = False,
+) -> InlineKeyboardMarkup:
+    if all_done:
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="🔄 مرور دوباره", callback_data=_cb(f"fc:reset:{job_id}")),
+                    InlineKeyboardButton(
+                        text="👁 مرور سریع", callback_data=_cb(f"study:spoiler:{job_id}")
+                    ),
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="🔙 بازگشت به جزوه", callback_data=_cb(f"menu:job:{job_id}:0")
+                    ),
+                    InlineKeyboardButton(text="🏠 منوی اصلی", callback_data=_cb("menu:home")),
+                ],
+            ]
+        )
+
+    toggle_btn = (
+        InlineKeyboardButton(text="🙈 پنهان کردن پاسخ", callback_data=_cb(f"fc:hide:{job_id}:{index}"))
+        if revealed
+        else InlineKeyboardButton(text="👁 نمایش پاسخ", callback_data=_cb(f"fc:show:{job_id}:{index}"))
+    )
+    know_label = "☑️ بلدم (ثبت‌شده)" if is_known else "✅ بلدم"
+    rows: list[list[InlineKeyboardButton]] = [
+        [toggle_btn, InlineKeyboardButton(text=know_label, callback_data=_cb(f"fc:know:{job_id}:{index}"))]
+    ]
+
+    nav_row: list[InlineKeyboardButton] = []
+    if index > 0:
+        nav_row.append(
+            InlineKeyboardButton(text="➡️ قبلی", callback_data=_cb(f"fc:nav:{job_id}:{index - 1}"))
+        )
+    if index < total - 1:
+        nav_row.append(
+            InlineKeyboardButton(text="⬅️ بعدی", callback_data=_cb(f"fc:nav:{job_id}:{index + 1}"))
+        )
+    if nav_row:
+        rows.append(nav_row)
+
+    rows.append(
+        [
+            InlineKeyboardButton(text="🔙 بازگشت به جزوه", callback_data=_cb(f"menu:job:{job_id}:0")),
+            InlineKeyboardButton(text="🏠 منوی اصلی", callback_data=_cb("menu:home")),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def parse_flashcard_callback(data: str | None) -> FlashcardRoute | None:
+    if not data or len(data.encode("utf-8")) > 64:
+        return None
+    m1 = _FC_SIMPLE_RE.match(data)
+    if m1:
+        return FlashcardRoute(action=m1.group(1), job_id=int(m1.group(2)), index=0)
+    m2 = _FC_CARD_RE.match(data)
+    if m2:
+        return FlashcardRoute(action=m2.group(1), job_id=int(m2.group(2)), index=int(m2.group(3)))
+    return None
 
 
 def parse_export_callback(data: str | None) -> ExportRoute | None:

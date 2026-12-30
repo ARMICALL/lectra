@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from lectra.asr.base import TranscriptSegment
@@ -24,12 +25,13 @@ def format_hhmmss(seconds: float) -> str:
 
 
 def estimate_tokens(text: str) -> int:
-    """Conservative token estimate suitable for mixed Persian/English text."""
+    """Persian-aware token estimate (~1.6 chars/token non-ASCII, ~4 chars/token ASCII)."""
     stripped = (text or "").strip()
     if not stripped:
         return 0
-    # Persian subword tokenization averages ~2.5-3.2 chars/token; English ~4 chars/token.
-    return max(1, (len(stripped) + 2) // 3)
+    ascii_chars = sum(1 for ch in stripped if ord(ch) < 128)
+    non_ascii_chars = len(stripped) - ascii_chars
+    return max(1, math.ceil(ascii_chars / 4.0 + non_ascii_chars / 1.6))
 
 
 def format_segment_line(seg: TranscriptSegment) -> str:

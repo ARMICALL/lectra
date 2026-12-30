@@ -13,9 +13,9 @@ WELCOME_MSG = (
     f"{RLM}لینک کلاس یا ویدئوی آموزشی (<b>کلاس دانشگاه/BBB، آپارات، لینک مستقیم رسانه یا HLS/m3u8</b>) "
     f"را بفرستید یا فایل صوتی/ویدئویی خود را همین‌جا ارسال یا فوروارد کنید.\n\n"
     f"{RLM}خروجی‌ها:\n"
-    f"{RLM}• متن کامل و زیرنویس زمان‌بندی‌شده (<code>TXT / SRT</code>)\n"
+    f"{RLM}• متن کامل (<code>TXT</code>)\n"
     f"{RLM}• ترجمه فارسی برای جلسات غیرفارسی\n"
-    f"{RLM}• خلاصه اجرایی، جزوه PDF، فایل Word، آزمون تستی، فلش‌کارت Anki و پرسش‌وپاسخ\n\n"
+    f"{RLM}• خلاصه اجرایی، جزوه PDF، فایل Word، آزمون تستی، فلش‌کارت تعاملی، مرور سریع لمسی و پرسش‌وپاسخ\n\n"
     f"{RLM}دستورها: /quota (سهمیه هفتگی) · /cancel (لغو عملیات فعال) · /help (راهنما)"
 )
 
@@ -73,7 +73,7 @@ ERROR_MESSAGES_FA: dict[str, str] = {
     "NORMALIZE_TIMEOUT": f"{RLM}⏱ آماده‌سازی فایل صوتی بیش از حد طول کشید. سهمیه شما بازگردانده شد.",
     "SERVER_RESTARTED": f"{RLM}🔄 سرور حین پردازش راه‌اندازی مجدد شد. سهمیه شما بازگردانده شد؛ لطفاً دوباره ارسال کنید.",
     "LLM_UNAVAILABLE": (
-        f"{RLM}⚠️ متن کامل و نسخه زمان‌بندی‌شده (SRT) آماده شد، اما سرویس هوش مصنوعی برای خلاصه‌سازی/ترجمه "
+        f"{RLM}⚠️ متن کامل (TXT) آماده شد، اما سرویس هوش مصنوعی برای خلاصه‌سازی/ترجمه "
         f"موقتاً در دسترس نبود. سهمیه شما بازگردانده شد؛ می‌توانید با دکمه زیر دوباره تلاش کنید."
     ),
     "FETCH_TIMEOUT": f"{RLM}⏱ زمان دریافت فایل از لینک به پایان رسید. سهمیه شما بازگردانده شد.",
@@ -158,10 +158,10 @@ MENU_GUIDE_STEPS: dict[int, str] = {
     3: (
         f"{RLM}📖 <b>راهنمای استفاده — خروجی‌ها و فایل‌ها (۳/۳)</b>\n\n"
         f"{RLM}• <b>خلاصه اجرایی و نکات کلیدی:</b> مستقیماً داخل چت به‌صورت منظم نمایش داده می‌شود.\n"
-        f"{RLM}• <b>متن کامل و زیرنویس زمان‌بندی‌شده:</b> قابل دریافت با فرمت‌های <code>TXT / SRT</code>.\n"
+        f"{RLM}• <b>متن کامل:</b> قابل دریافت با فرمت <code>TXT</code>.\n"
         f"{RLM}• <b>ترجمه فارسی:</b> برای کلاس‌های غیرفارسی (مثلاً انگلیسی) همراه با اصطلاحات تخصصی.\n"
         f"{RLM}• <b>جزوه PDF، فایل Word، نکات امتحانی و جزوه SI:</b> آماده مطالعه و ویرایش.\n"
-        f"{RLM}• <b>ابزارهای فعال مطالعه:</b> آزمون تستی، تقلب‌نامه، فلش‌کارت Anki و سوال از جزوه."
+        f"{RLM}• <b>ابزارهای فعال مطالعه:</b> آزمون تستی، تقلب‌نامه، فلش‌کارت تعاملی، مرور سریع لمسی و سوال از جزوه."
     ),
 }
 
@@ -395,13 +395,103 @@ SEARCH_EMPTY_RESULTS = (
 )
 
 EXPORT_PREPARING_DOCX = f"{RLM}⏳ در حال ساخت فایل Word راست‌به‌چپ…"
-EXPORT_PREPARING_ANKI = f"{RLM}⏳ در حال ساخت فلش‌کارت‌های Anki از این جلسه…"
-EXPORT_DOCX_ERROR = f"{RLM}⚠️ ساخت فایل Word موقتاً ناموفق بود. می‌توانید نسخه PDF یا MD را دریافت کنید."
+EXPORT_DOCX_ERROR = f"{RLM}⚠️ ساخت فایل Word موقتاً ناموفق بود. می‌توانید نسخه PDF یا TXT را دریافت کنید."
 EXPORT_NO_TRANSCRIPT = f"{RLM}⚠️ متن این جلسه برای خروجی در دسترس نیست."
-EXPORT_ANKI_CAPTION = (
-    f"{RLM}🃏 فایل فلش‌کارت Anki (UTF-8) آماده است!\n"
-    f"{RLM}روش ایمپورت: در Anki از مسیر <code>File → Import</code> فایل را انتخاب کنید (جداکننده: Comma، ستون‌ها: Front · Back · Tags)."
-)
+
+STUDY_PREPARING_FLASHCARDS = f"{RLM}⏳ در حال آماده‌سازی فلش‌کارت‌های تعاملی این جلسه…"
+STUDY_PREPARING_SPOILER = f"{RLM}⏳ در حال آماده‌سازی مرور سریع لمسی…"
+SPOILER_REVIEW_EMPTY = f"{RLM}ℹ️ فعلاً سوال یا فلش‌کارتی برای مرور سریع این جلسه موجود نیست."
+FLASHCARD_KNOWN_TOAST = "✅ عالی! به موارد بلدم اضافه شد"
+
+
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _clip_plain(text: str, max_len: int) -> str:
+    cleaned = (text or "").strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max(1, max_len - 1)].rstrip() + "…"
+
+
+def format_spoiler_review_chunks(
+    title: str,
+    pairs: list[tuple[str, str]],
+    *,
+    max_utf16: int = 4000,
+) -> list[str]:
+    """Formats Q&A pairs using native Telegram <tg-spoiler> tags, split cleanly on item boundaries."""
+    safe_title = html.escape(_clip_plain(title or "جلسه آموزشی", 90), quote=True)
+    header = (
+        f"{RLM}👁 <b>مرور سریع لمسی: {safe_title}</b>\n"
+        f"{RLM}برای دیدن پاسخ، روی قسمت تار هر سوال ضربه بزنید 👇\n"
+    )
+    items: list[str] = []
+    for idx, (raw_q, raw_a) in enumerate(pairs, start=1):
+        q_txt = _clip_plain(raw_q, 600)
+        a_txt = _clip_plain(raw_a, 1400)
+        if not q_txt or not a_txt:
+            continue
+        safe_q = html.escape(q_txt, quote=True)
+        safe_a = html.escape(a_txt, quote=True)
+        items.append(f"{RLM}<b>{idx}. {safe_q}</b>\n{RLM}پاسخ: <tg-spoiler>{safe_a}</tg-spoiler>")
+
+    if not items:
+        return [SPOILER_REVIEW_EMPTY]
+
+    chunks: list[str] = []
+    current = header
+    for block in items:
+        sep = "\n\n"
+        candidate = f"{current}{sep}{block}" if current else block
+        if current and _utf16_len(candidate) > max_utf16:
+            chunks.append(current)
+            current = f"{RLM}👁 <b>مرور سریع (ادامه)</b>\n\n{block}"
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def render_flashcard_text(
+    title: str,
+    front: str,
+    back: str,
+    index: int,
+    total: int,
+    *,
+    revealed: bool,
+    known_count: int,
+    is_known: bool,
+) -> str:
+    safe_title = html.escape(_clip_plain(title or "جلسه آموزشی", 70), quote=True)
+    safe_front = html.escape((front or "").strip(), quote=True)
+    known_badge = " · ✅ بلدم" if is_known else ""
+    lines = [
+        f"{RLM}🗂 <b>فلش‌کارت تعاملی</b> · <code>{index + 1} / {total}</code>{known_badge}",
+        f"{RLM}📘 <i>{safe_title}</i>",
+        f"{RLM}📊 پیشرفت: <b>{known_count}</b> از <b>{total}</b> کارت",
+        "",
+        f"{RLM}<b>سوال:</b>\n{RLM}{safe_front}",
+    ]
+    if revealed:
+        safe_back = html.escape((back or "").strip(), quote=True)
+        lines.extend(["", f"{RLM}<b>پاسخ:</b>\n{RLM}{safe_back}"])
+    else:
+        lines.extend(["", f"{RLM}<i>برای دیدن پاسخ، دکمه «نمایش پاسخ» را بزنید.</i>"])
+    return "\n".join(lines)
+
+
+def render_flashcard_done_text(title: str, total: int) -> str:
+    safe_title = html.escape(_clip_plain(title or "جلسه آموزشی", 70), quote=True)
+    return (
+        f"{RLM}🎉 <b>آفرین! تمام فلش‌کارت‌ها را مرور کردید</b>\n\n"
+        f"{RLM}📘 <i>{safe_title}</i>\n"
+        f"{RLM}✅ <b>{total}</b> از <b>{total}</b> کارت با موفقیت به‌عنوان «بلدم» ثبت شد.\n\n"
+        f"{RLM}می‌توانید مرور را دوباره شروع کنید یا از «مرور سریع لمسی» استفاده کنید."
+    )
 
 
 def format_search_results_html(query: str, results: list[dict[str, Any]]) -> str:

@@ -18,7 +18,7 @@ from lectra.bot.keyboards import (
     parse_retry_llm_callback,
 )
 from lectra.bot.menu_keyboards import build_main_menu_keyboard
-from lectra.bot.messages_fa import MENU_HOME_TEXT, format_error_fa
+from lectra.bot.messages_fa import MENU_HOME_TEXT, format_error_fa, format_short_date
 from lectra.bot.progress import ProgressEditor
 from lectra.bot.search_handlers import SearchPromptStore
 from lectra.bot.study_sessions import StudySessionStore
@@ -28,20 +28,20 @@ from lectra.export.file_cache import ExportFileCache
 from lectra.export.formatter import (
     RLM,
     export_md,
-    export_srt,
-    export_timestamped_txt,
     export_txt,
     format_duration_fa,
     format_html_summary,
     utf16_len,
 )
 from lectra.export.pdf_exporter import (
+    PDF_CACHE_VERSION,
     PDFExportError,
     artifact_to_pdf_payload,
     build_pdf_payload,
+    build_study_guide_pdf_payload,
     render_pdf_with_typst,
+    text_to_clean_paragraphs,
 )
-from lectra.llm.chunker import format_hhmmss
 from lectra.llm.router import LLMAllProvidersFailedError
 from lectra.worker.pipeline import LecturePipeline
 from lectra.worker.queue import JobQueue
@@ -57,12 +57,21 @@ _KIND_TO_MODE = {
 }
 _KIND_FILENAMES = {
     "tr": "transcript",
-    "ts": "timestamped",
     "fa": "translation_fa",
-    "kp": "key_points",
+    "kp": "study_guide",
     "ex": "exam_points",
     "si": "si_digest",
 }
+
+
+def _safe_json_dict(raw: str | None) -> dict:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        return {}
 
 
 async def _load_owned_job(callback: CallbackQuery, repo: Repository, job_id: int):
@@ -185,8 +194,17 @@ async def handle_artifact_cb(
 
     await callback.answer()
     title = str(t_row.get("title") or "جلسه آموزشی")
-    meta_line = f"مدت: {format_duration_fa(float(t_row['duration_sec']))} · زبان: {t_row['detected_lang']}"
+    raw_lang = str(t_row.get("detected_lang") or "—")
+    lang_label = "فارسی" if raw_lang.lower().startswith("fa") else raw_lang
+    date_str = format_short_date(job.get("finished_at") or job.get("created_at"))
+    meta_parts = []
+    if date_str != "—":
+        meta_parts.append(f"تاریخ: {date_str}")
+    meta_parts.append(f"مدت: {format_duration_fa(float(t_row['duration_sec']))}")
+    meta_parts.append(f"زبان: {lang_label}")
+    meta_line = " · ".join(meta_parts)
     base_name = f"lectra_{job_id}_{_KIND_FILENAMES[kind]}"
+    tid = int(t_row["id"])
 
     if kind == "tr":
         text = str(t_row["plain_text"])
@@ -197,39 +215,23 @@ async def handle_artifact_cb(
             data = export_md(title, text)
             await callback.message.answer_document(BufferedInputFile(data, f"{base_name}.md"))
         elif fmt == "pdf":
-            segs = json.loads(t_row["segments_json"] or "[]")
             payload = build_pdf_payload(
                 title=title,
-                kind_label="متن کامل کلاس",
+                kind_label="متن پاک‌سازی‌شده جلسه",
                 meta_line=meta_line,
-                paragraphs=[
-                    {"timestamp": format_hhmmss(float(s.get("start_sec", 0.0))), "text": s.get("text", "")}
-                    for s in segs
-                ],
+                paragraphs=text_to_clean_paragraphs(text),
             )
             await _send_pdf(callback, job_id, "tr", payload, f"{base_name}.pdf", settings)
         return
 
-    if kind == "ts":
-        segs = json.loads(t_row["segments_json"] or "[]")
-        if fmt == "srt":
-            await callback.message.answer_document(
-                BufferedInputFile(export_srt(segs), f"{base_name}.srt")
-            )
-        else:
-            await callback.message.answer_document(
-                BufferedInputFile(export_timestamped_txt(segs), f"{base_name}.txt")
-            )
-        return
-
     mode = _KIND_TO_MODE[kind]
-    art = await repo.get_artifact_for_transcript(int(t_row["id"]), mode)
+    art = await repo.get_artifact_for_transcript(tid, mode)
     if art is None:
         await callback.message.answer(format_error_fa("LLM_UNAVAILABLE"), parse_mode="HTML")
         return
 
     content_md = str(art["content_md"])
-    content_json = json.loads(art["content_json"]) if art.get("content_json") else {}
+    content_json = _safe_json_dict(art.get("content_json"))
 
     if fmt == "md":
         if kind == "ex" and utf16_len(content_md) <= 3800:
@@ -241,7 +243,19 @@ async def handle_artifact_cb(
                 BufferedInputFile(content_md.encode("utf-8"), f"{base_name}.md")
             )
     elif fmt == "pdf":
-        payload = artifact_to_pdf_payload(mode, content_json, meta_line=meta_line)
+        if kind == "kp":
+            cheat_row = await repo.get_study_artifact(tid, "cheat_sheet")
+            exam_row = await repo.get_artifact_for_transcript(tid, "exam_points")
+            payload = build_study_guide_pdf_payload(
+                key_points=content_json,
+                cheat_sheet=_safe_json_dict(cheat_row.get("content_json") if cheat_row else None),
+                exam_points=_safe_json_dict(exam_row.get("content_json") if exam_row else None),
+                fallback_title=title,
+                fallback_plain_text=str(t_row.get("plain_text") or ""),
+                meta_line=meta_line,
+            )
+        else:
+            payload = artifact_to_pdf_payload(mode, content_json, meta_line=meta_line)
         await _send_pdf(callback, job_id, kind, payload, f"{base_name}.pdf", settings)
 
 
@@ -257,7 +271,8 @@ async def _send_pdf(
     assert callback.from_user is not None
     user_id = int(callback.from_user.id)
     cache = ExportFileCache(settings.resolved_export_cache_dir)
-    cached_pdf = cache.get(user_id, job_id, kind, "pdf")
+    cache_kind = f"{kind}_{PDF_CACHE_VERSION}"
+    cached_pdf = cache.get(user_id, job_id, cache_kind, "pdf")
     if cached_pdf is not None:
         await callback.message.answer_document(BufferedInputFile(cached_pdf, filename))
         return
@@ -269,11 +284,11 @@ async def _send_pdf(
             fonts_dir=settings.fonts_dir,
             timeout_sec=settings.pdf_timeout_sec,
         )
-        cache.put(user_id, job_id, kind, "pdf", pdf_bytes)
+        cache.put(user_id, job_id, cache_kind, "pdf", pdf_bytes)
         await callback.message.answer_document(BufferedInputFile(pdf_bytes, filename))
     except PDFExportError as exc:
         logger.warning("PDF export failed: %s", exc)
         await callback.message.answer(
-            f"{RLM}⚠️ ساخت فایل PDF موقتاً ناموفق بود؛ می‌توانید نسخه MD را دریافت کنید.",
+            f"{RLM}⚠️ ساخت فایل PDF موقتاً ناموفق بود؛ می‌توانید نسخه Word یا TXT را دریافت کنید.",
             parse_mode="HTML",
         )

@@ -1,4 +1,4 @@
-"""Callback handlers for Word (.docx) and Anki (.csv) exports."""
+"""Callback handler for Word (.docx) export."""
 
 from __future__ import annotations
 
@@ -12,24 +12,17 @@ from aiogram.types import BufferedInputFile, CallbackQuery, FSInputFile, Message
 
 from lectra.bot.keyboards import parse_export_callback
 from lectra.bot.messages_fa import (
-    EXPORT_ANKI_CAPTION,
     EXPORT_DOCX_ERROR,
     EXPORT_NO_TRANSCRIPT,
-    EXPORT_PREPARING_ANKI,
     EXPORT_PREPARING_DOCX,
-    STUDY_LLM_ERROR,
     format_short_date,
     safe_job_title,
 )
-from lectra.bot.study_handlers import _row_to_transcript_result
 from lectra.config import Settings
 from lectra.db.repository import Repository
-from lectra.export.anki_exporter import export_anki_csv
 from lectra.export.docx_exporter import DOCX_CACHE_KIND, build_lecture_docx
 from lectra.export.file_cache import ExportFileCache
 from lectra.export.formatter import format_duration_fa
-from lectra.llm.router import LLMAllProvidersFailedError, LLMRouter
-from lectra.llm.schemas import AnkiDeckOutput
 
 logger = logging.getLogger(__name__)
 router = Router(name="export")
@@ -49,7 +42,6 @@ async def _safe_answer(
 async def handle_export_callback(
     callback: CallbackQuery,
     repo: Repository,
-    llm_router: LLMRouter,
     settings: Settings,
 ) -> None:
     route = parse_export_callback(callback.data)
@@ -78,8 +70,6 @@ async def handle_export_callback(
     await _safe_answer(callback)
     if route.fmt == "docx":
         await _handle_docx_export(callback.message, route.job_id, job, t_row, repo, settings)
-    elif route.fmt == "anki":
-        await _handle_anki_export(callback.message, route.job_id, t_row, repo, llm_router)
 
 
 async def _handle_docx_export(
@@ -133,40 +123,3 @@ async def _handle_docx_export(
             doc_path.unlink(missing_ok=True)
         with contextlib.suppress(TelegramBadRequest):
             await status_msg.delete()
-
-
-async def _handle_anki_export(
-    msg: Message,
-    job_id: int,
-    t_row: dict,
-    repo: Repository,
-    llm_router: LLMRouter,
-) -> None:
-    transcript_id = int(t_row["id"])
-    cached = await repo.get_study_artifact(transcript_id, "anki")
-    deck: AnkiDeckOutput | None = None
-    if cached is not None:
-        try:
-            deck = AnkiDeckOutput.model_validate_json(str(cached["content_json"]))
-        except Exception:  # noqa: BLE001 - regenerate cleanly if stale schema
-            deck = None
-
-    status_msg: Message | None = None
-    if deck is None:
-        status_msg = await msg.answer(EXPORT_PREPARING_ANKI, parse_mode="HTML")
-        try:
-            tr = _row_to_transcript_result(t_row)
-            deck, _meta = await llm_router.generate_anki_cards(tr)
-            await repo.save_study_artifact(transcript_id, "anki", deck.model_dump_json())
-        except LLMAllProvidersFailedError:
-            await status_msg.edit_text(STUDY_LLM_ERROR, parse_mode="HTML")
-            return
-        with contextlib.suppress(TelegramBadRequest):
-            await status_msg.delete()
-
-    csv_bytes = export_anki_csv(deck)
-    await msg.answer_document(
-        BufferedInputFile(csv_bytes, filename=f"lectra_{job_id}_anki.csv"),
-        caption=EXPORT_ANKI_CAPTION,
-        parse_mode="HTML",
-    )

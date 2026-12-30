@@ -15,11 +15,14 @@ from aiogram.types import CallbackQuery, Message
 from lectra.asr.base import TranscriptResult, TranscriptSegment
 from lectra.bot.keyboards import (
     build_chat_exit_keyboard,
+    build_flashcard_keyboard,
     build_study_back_keyboard,
+    parse_flashcard_callback,
     parse_study_callback,
 )
 from lectra.bot.menu_keyboards import build_main_menu_keyboard
 from lectra.bot.messages_fa import (
+    FLASHCARD_KNOWN_TOAST,
     MENU_HOME_TEXT,
     STUDY_CHAT_EXIT_OK,
     STUDY_CHAT_RATE_LIMITED,
@@ -27,25 +30,32 @@ from lectra.bot.messages_fa import (
     STUDY_NO_TRANSCRIPT,
     STUDY_PREPARING_ANSWER,
     STUDY_PREPARING_CHEAT,
+    STUDY_PREPARING_FLASHCARDS,
     STUDY_PREPARING_QUIZ,
+    STUDY_PREPARING_SPOILER,
     STUDY_QUIZ_DONE,
     STUDY_QUIZ_HEADER,
     format_cheat_sheet_html,
     format_lecture_answer_html,
+    format_spoiler_review_chunks,
+    render_flashcard_done_text,
+    render_flashcard_text,
     render_study_chat_intro,
     safe_job_title,
 )
-from lectra.bot.study_sessions import StudySessionStore
+from lectra.bot.study_sessions import FlashcardProgressStore, StudySessionStore
 from lectra.config import Settings
 from lectra.db.repository import Repository
 from lectra.export.formatter import split_html_message
 from lectra.llm.chunker import estimate_tokens
+from lectra.llm.context import build_study_source_transcript
 from lectra.llm.router import LLMAllProvidersFailedError, LLMRouter
-from lectra.llm.schemas import CheatSheetOutput, QuizOutput
+from lectra.llm.schemas import AnkiDeckOutput, CheatSheetOutput, QuizOutput
 from lectra.security.rate_limit import UserCooldownLimiter
 
 logger = logging.getLogger(__name__)
 router = Router(name="study")
+_DEFAULT_FLASHCARD_PROGRESS = FlashcardProgressStore()
 
 _URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
 _WORD_RE = re.compile(r"[^\W_]{2,}", re.UNICODE)
@@ -277,6 +287,276 @@ async def handle_study_callback(
         await _handle_cheat_sheet(
             callback.message, job_id, transcript_id, t_row, repo, llm_router
         )
+        return
+
+    if route.action == "spoiler":
+        title = safe_job_title(t_row.get("title"), job.get("source_label"), job_id, max_len=80)
+        await _handle_spoiler_review(
+            callback.message, job_id, transcript_id, title, t_row, repo, llm_router
+        )
+
+
+async def _load_or_generate_flashcards(
+    msg: Message,
+    transcript_id: int,
+    t_row: dict,
+    repo: Repository,
+    llm_router: LLMRouter,
+    preparing_text: str,
+) -> AnkiDeckOutput | None:
+    cached = await repo.get_study_artifact(transcript_id, "anki")
+    deck: AnkiDeckOutput | None = None
+    if cached is not None:
+        try:
+            deck = AnkiDeckOutput.model_validate_json(str(cached["content_json"]))
+        except Exception:  # noqa: BLE001 - regenerate cleanly if stale schema
+            deck = None
+    if deck is not None and deck.cards:
+        return deck
+
+    status_msg = await msg.answer(preparing_text, parse_mode="HTML")
+    try:
+        kp_art = await repo.get_artifact_for_transcript(transcript_id, "key_points")
+        ex_art = await repo.get_artifact_for_transcript(transcript_id, "exam_points")
+        kp_json = (
+            json.loads(str(kp_art["content_json"]))
+            if (kp_art and kp_art.get("content_json"))
+            else None
+        )
+        ex_json = (
+            json.loads(str(ex_art["content_json"]))
+            if (ex_art and ex_art.get("content_json"))
+            else None
+        )
+        tr = build_study_source_transcript(
+            t_row, key_points=kp_json, exam_points=ex_json, max_tokens=1800
+        )
+        deck, _meta = await llm_router.generate_anki_cards(tr)
+        await repo.save_study_artifact(transcript_id, "anki", deck.model_dump_json())
+    except LLMAllProvidersFailedError:
+        await status_msg.edit_text(STUDY_LLM_ERROR, parse_mode="HTML")
+        return None
+    except Exception:
+        logger.exception("Flashcard generation failed for transcript %s", transcript_id)
+        await status_msg.edit_text(STUDY_LLM_ERROR, parse_mode="HTML")
+        return None
+    with contextlib.suppress(TelegramBadRequest):
+        await status_msg.delete()
+    return deck
+
+
+async def _handle_spoiler_review(
+    msg: Message,
+    job_id: int,
+    transcript_id: int,
+    title: str,
+    t_row: dict,
+    repo: Repository,
+    llm_router: LLMRouter,
+) -> None:
+    pairs: list[tuple[str, str]] = []
+    # 1) Prefer already-cached flashcards (zero extra LLM call).
+    cached_fc = await repo.get_study_artifact(transcript_id, "anki")
+    if cached_fc is not None:
+        try:
+            deck = AnkiDeckOutput.model_validate_json(str(cached_fc["content_json"]))
+            pairs = [(c.front, c.back) for c in deck.cards if c.front.strip() and c.back.strip()]
+        except Exception:  # noqa: BLE001
+            pairs = []
+
+    # 2) Otherwise reuse cached exam_points high-yield questions (zero extra LLM call).
+    if not pairs:
+        ex_art = await repo.get_artifact_for_transcript(transcript_id, "exam_points")
+        if ex_art and ex_art.get("content_json"):
+            try:
+                ex_json = json.loads(str(ex_art["content_json"]))
+                for q in ex_json.get("high_yield_questions") or []:
+                    if not isinstance(q, dict):
+                        continue
+                    q_txt = str(q.get("question") or "").strip()
+                    a_txt = str(q.get("answer_hint") or "").strip()
+                    if q_txt and a_txt:
+                        pairs.append((q_txt, a_txt))
+            except (json.JSONDecodeError, TypeError):
+                pairs = []
+
+    # 3) Otherwise generate & cache flashcards once so both Spoiler Review and Deck are instant.
+    if not pairs:
+        deck = await _load_or_generate_flashcards(
+            msg, transcript_id, t_row, repo, llm_router, STUDY_PREPARING_SPOILER
+        )
+        if deck is None:
+            return
+        pairs = [(c.front, c.back) for c in deck.cards if c.front.strip() and c.back.strip()]
+
+    chunks = format_spoiler_review_chunks(title, pairs, max_utf16=4000)
+    kb = build_study_back_keyboard(job_id, page=0)
+    for idx, chunk in enumerate(chunks):
+        await msg.answer(
+            chunk,
+            parse_mode="HTML",
+            reply_markup=kb if idx == len(chunks) - 1 else None,
+        )
+
+
+def _next_unknown_index(current: int, total: int, known: set[int]) -> int | None:
+    if len(known) >= total:
+        return None
+    for offset in range(1, total + 1):
+        cand = (current + offset) % total
+        if cand not in known:
+            return cand
+    return None
+
+
+async def _edit_flashcard_message(
+    msg: Message,
+    text: str,
+    reply_markup,
+) -> None:
+    try:
+        await msg.edit_text(text, parse_mode="HTML", reply_markup=reply_markup)
+    except TelegramBadRequest as exc:
+        if "message is not modified" in str(exc).lower():
+            return
+        await msg.answer(text, parse_mode="HTML", reply_markup=reply_markup)
+
+
+@router.callback_query(lambda c: parse_flashcard_callback(c.data) is not None)
+async def handle_flashcard_callback(
+    callback: CallbackQuery,
+    repo: Repository,
+    llm_router: LLMRouter,
+    flashcard_progress: FlashcardProgressStore | None = None,
+) -> None:
+    route = parse_flashcard_callback(callback.data)
+    if route is None or callback.from_user is None or not isinstance(callback.message, Message):
+        await _safe_answer(callback)
+        return
+
+    user_id = int(callback.from_user.id)
+    owned = await _load_owned_transcript(repo, user_id, route.job_id)
+    if owned is None:
+        await _safe_answer(callback, "دسترسی مجاز نیست.", show_alert=True)
+        return
+    job, t_row = owned
+    if not t_row:
+        await _safe_answer(callback, "متن جلسه موجود نیست.", show_alert=True)
+        await callback.message.answer(STUDY_NO_TRANSCRIPT, parse_mode="HTML")
+        return
+
+    progress = flashcard_progress or _DEFAULT_FLASHCARD_PROGRESS
+    transcript_id = int(t_row["id"])
+    title = safe_job_title(t_row.get("title"), job.get("source_label"), route.job_id, max_len=70)
+
+    if route.action == "open":
+        await _safe_answer(callback)
+        deck = await _load_or_generate_flashcards(
+            callback.message,
+            transcript_id,
+            t_row,
+            repo,
+            llm_router,
+            STUDY_PREPARING_FLASHCARDS,
+        )
+        if deck is None or not deck.cards:
+            return
+        known = progress.get_known(user_id, route.job_id)
+        total = len(deck.cards)
+        idx = 0
+        text = render_flashcard_text(
+            title,
+            deck.cards[idx].front,
+            deck.cards[idx].back,
+            idx,
+            total,
+            revealed=False,
+            known_count=len(known & set(range(total))),
+            is_known=idx in known,
+        )
+        kb = build_flashcard_keyboard(
+            route.job_id, idx, total, revealed=False, is_known=idx in known
+        )
+        await callback.message.answer(text, parse_mode="HTML", reply_markup=kb)
+        return
+
+    # Load deck for in-place navigation / reveal / mastery updates
+    deck = await _load_or_generate_flashcards(
+        callback.message,
+        transcript_id,
+        t_row,
+        repo,
+        llm_router,
+        STUDY_PREPARING_FLASHCARDS,
+    )
+    if deck is None or not deck.cards:
+        await _safe_answer(callback)
+        return
+    total = len(deck.cards)
+
+    if route.action == "reset":
+        progress.reset(user_id, route.job_id)
+        await _safe_answer(callback)
+        idx = 0
+        text = render_flashcard_text(
+            title,
+            deck.cards[idx].front,
+            deck.cards[idx].back,
+            idx,
+            total,
+            revealed=False,
+            known_count=0,
+            is_known=False,
+        )
+        kb = build_flashcard_keyboard(route.job_id, idx, total, revealed=False, is_known=False)
+        await _edit_flashcard_message(callback.message, text, kb)
+        return
+
+    idx = max(0, min(total - 1, route.index))
+
+    if route.action == "know":
+        known = progress.mark_known(user_id, route.job_id, idx) & set(range(total))
+        await _safe_answer(callback, FLASHCARD_KNOWN_TOAST)
+        next_idx = _next_unknown_index(idx, total, known)
+        if next_idx is None:
+            text = render_flashcard_done_text(title, total)
+            kb = build_flashcard_keyboard(
+                route.job_id, idx, total, revealed=False, is_known=True, all_done=True
+            )
+        else:
+            text = render_flashcard_text(
+                title,
+                deck.cards[next_idx].front,
+                deck.cards[next_idx].back,
+                next_idx,
+                total,
+                revealed=False,
+                known_count=len(known),
+                is_known=False,
+            )
+            kb = build_flashcard_keyboard(
+                route.job_id, next_idx, total, revealed=False, is_known=False
+            )
+        await _edit_flashcard_message(callback.message, text, kb)
+        return
+
+    await _safe_answer(callback)
+    known = progress.get_known(user_id, route.job_id) & set(range(total))
+    revealed = route.action == "show"
+    text = render_flashcard_text(
+        title,
+        deck.cards[idx].front,
+        deck.cards[idx].back,
+        idx,
+        total,
+        revealed=revealed,
+        known_count=len(known),
+        is_known=idx in known,
+    )
+    kb = build_flashcard_keyboard(
+        route.job_id, idx, total, revealed=revealed, is_known=idx in known
+    )
+    await _edit_flashcard_message(callback.message, text, kb)
 
 
 async def _handle_quiz(
@@ -301,7 +581,13 @@ async def _handle_quiz(
     if quiz is None:
         status_msg = await msg.answer(STUDY_PREPARING_QUIZ, parse_mode="HTML")
         try:
-            tr = _row_to_transcript_result(t_row)
+            kp_art = await repo.get_artifact_for_transcript(transcript_id, "key_points")
+            ex_art = await repo.get_artifact_for_transcript(transcript_id, "exam_points")
+            kp_json = json.loads(str(kp_art["content_json"])) if (kp_art and kp_art.get("content_json")) else None
+            ex_json = json.loads(str(ex_art["content_json"])) if (ex_art and ex_art.get("content_json")) else None
+            tr = build_study_source_transcript(
+                t_row, key_points=kp_json, exam_points=ex_json, max_tokens=1800
+            )
             quiz, _meta = await llm_router.generate_quiz(tr)
             await repo.save_study_artifact(transcript_id, "quiz", quiz.model_dump_json())
         except LLMAllProvidersFailedError:
@@ -354,7 +640,13 @@ async def _handle_cheat_sheet(
     if cheat is None:
         status_msg = await msg.answer(STUDY_PREPARING_CHEAT, parse_mode="HTML")
         try:
-            tr = _row_to_transcript_result(t_row)
+            kp_art = await repo.get_artifact_for_transcript(transcript_id, "key_points")
+            ex_art = await repo.get_artifact_for_transcript(transcript_id, "exam_points")
+            kp_json = json.loads(str(kp_art["content_json"])) if (kp_art and kp_art.get("content_json")) else None
+            ex_json = json.loads(str(ex_art["content_json"])) if (ex_art and ex_art.get("content_json")) else None
+            tr = build_study_source_transcript(
+                t_row, key_points=kp_json, exam_points=ex_json, max_tokens=1800
+            )
             cheat, _meta = await llm_router.generate_cheat_sheet(tr)
             await repo.save_study_artifact(transcript_id, "cheat_sheet", cheat.model_dump_json())
         except LLMAllProvidersFailedError:

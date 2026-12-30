@@ -206,7 +206,12 @@ def build_job_detail_keyboard(
         )
     rows.append(
         [
-            InlineKeyboardButton(text="🗂 فلش‌کارت Anki", callback_data=_cb(f"export:anki:{job_id}")),
+            InlineKeyboardButton(text="🗂 فلش‌کارت", callback_data=_cb(f"fc:open:{job_id}")),
+            InlineKeyboardButton(text="👁 مرور سریع", callback_data=_cb(f"study:spoiler:{job_id}")),
+        ]
+    )
+    rows.append(
+        [
             InlineKeyboardButton(text="💬 سوال از این جلسه", callback_data=_cb(f"study:chat:{job_id}")),
         ]
     )
@@ -229,7 +234,6 @@ def build_job_detail_keyboard(
     rows.append(
         [
             InlineKeyboardButton(text="📃 متن کامل (TXT)", callback_data=_cb(f"a:{job_id}:tr:txt")),
-            InlineKeyboardButton(text="⏱ زیرنویس (SRT)", callback_data=_cb(f"a:{job_id}:ts:srt")),
         ]
     )
     rows.append(

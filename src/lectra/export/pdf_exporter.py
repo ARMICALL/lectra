@@ -1,15 +1,26 @@
-"""Sandboxed Typst Persian RTL PDF exporter using strict JSON-only data binding."""
+"""Sandboxed Typst Persian RTL study-guide PDF exporter (JSON-only data binding)."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
 
-from lectra.llm.chunker import format_hhmmss
+# Bump whenever the Typst template or payload layout changes so stale cached PDFs regenerate.
+PDF_CACHE_VERSION = "v2"
+
+_RANGE_CUE_RE = re.compile(
+    r"\b\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?\s*-->\s*\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?\b"
+)
+_BRACKETED_TS_RE = re.compile(r"\[\s*\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?\s*\]")
+_LEADING_BARE_TS_RE = re.compile(
+    r"(?m)^\s*(?:\d{1,2}:)?\d{2}:\d{2}(?:[.,]\d{1,3})?\s*(?:[-–—:|]\s*|\s+)"
+)
+_MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
 
 
 class PDFExportError(RuntimeError):
@@ -20,6 +31,73 @@ def _str(val: Any) -> str:
     return "" if val is None else str(val)
 
 
+def strip_timestamps(text: Any) -> str:
+    """Removes raw subtitle/audio timestamp cues while preserving Persian prose and math."""
+    raw = _str(text)
+    if not raw:
+        return ""
+    cleaned = _RANGE_CUE_RE.sub("", raw)
+    cleaned = _BRACKETED_TS_RE.sub("", cleaned)
+    cleaned = _LEADING_BARE_TS_RE.sub("", cleaned)
+    lines = [_MULTI_SPACE_RE.sub(" ", line).strip() for line in cleaned.splitlines()]
+    return "\n".join(lines).strip()
+
+
+def _clean_str_list(items: Any) -> list[str]:
+    if not items:
+        return []
+    out: list[str] = []
+    for item in items:
+        cleaned = strip_timestamps(item)
+        if cleaned:
+            out.append(cleaned)
+    return out
+
+
+def text_to_clean_paragraphs(text: str, *, max_para_chars: int = 550) -> list[dict[str, str]]:
+    """Converts raw transcript text into clean, timestamp-free flowing paragraphs."""
+    cleaned = strip_timestamps(text)
+    if not cleaned:
+        return []
+
+    raw_lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    if not raw_lines:
+        return []
+
+    paragraphs: list[dict[str, str]] = []
+    buf: list[str] = []
+    buf_len = 0
+    for line in raw_lines:
+        if buf and buf_len + len(line) + 1 > max_para_chars:
+            paragraphs.append({"text": " ".join(buf)})
+            buf = []
+            buf_len = 0
+        buf.append(line)
+        buf_len += len(line) + 1
+    if buf:
+        paragraphs.append({"text": " ".join(buf)})
+    return paragraphs
+
+
+def _normalize_cheat_sheet(cheat_sheet: dict[str, Any] | None) -> dict[str, Any]:
+    cs = cheat_sheet if isinstance(cheat_sheet, dict) else {}
+    raw_comps = cs.get("comparisons") or []
+    comparisons = [
+        {
+            "topic": strip_timestamps(c.get("topic")),
+            "points": _clean_str_list(c.get("points")),
+        }
+        for c in raw_comps
+        if isinstance(c, dict) and (strip_timestamps(c.get("topic")) or _clean_str_list(c.get("points")))
+    ]
+    return {
+        "key_definitions": _clean_str_list(cs.get("key_definitions")),
+        "formulas": _clean_str_list(cs.get("formulas")),
+        "exam_traps": _clean_str_list(cs.get("exam_traps")),
+        "comparisons": comparisons,
+    }
+
+
 def build_pdf_payload(
     *,
     title: str | None,
@@ -27,63 +105,127 @@ def build_pdf_payload(
     meta_line: str | None = None,
     summary: str | None = None,
     sections: list[dict[str, Any]] | None = None,
+    cheat_sheet: dict[str, Any] | None = None,
     questions: list[dict[str, Any]] | None = None,
     terms: list[dict[str, Any]] | None = None,
     paragraphs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Produces a JSON-safe payload with zero null values for assets/templates/lecture_pdf.typ."""
+    """Produces a JSON-safe, timestamp-free payload for assets/templates/lecture_pdf.typ."""
+    clean_sections = []
+    for s in sections or []:
+        if not isinstance(s, dict):
+            continue
+        heading = strip_timestamps(s.get("heading"))
+        body = strip_timestamps(s.get("body"))
+        bullets = _clean_str_list(s.get("bullets"))
+        if heading or body or bullets:
+            clean_sections.append(
+                {
+                    "heading": heading,
+                    "body": body,
+                    "bullets": bullets,
+                }
+            )
+
+    clean_questions = []
+    for q in questions or []:
+        if not isinstance(q, dict):
+            continue
+        q_text = strip_timestamps(q.get("question"))
+        if q_text:
+            clean_questions.append(
+                {
+                    "question": q_text,
+                    "answer_hint": strip_timestamps(q.get("answer_hint")),
+                }
+            )
+
+    clean_terms = []
+    for t in terms or []:
+        if not isinstance(t, dict):
+            continue
+        term = _str(t.get("term")).strip()
+        fa = _str(t.get("fa")).strip()
+        note = strip_timestamps(t.get("note"))
+        if term or fa:
+            clean_terms.append({"term": term, "fa": fa, "note": note})
+
+    clean_paragraphs = []
+    for p in paragraphs or []:
+        if not isinstance(p, dict):
+            continue
+        txt = strip_timestamps(p.get("text"))
+        if txt:
+            clean_paragraphs.append({"text": txt})
+
     return {
-        "title": _str(title) or "جزوه کلاس",
-        "kind_label": _str(kind_label),
-        "meta_line": _str(meta_line),
-        "summary": _str(summary),
-        "sections": [
-            {
-                "timestamp": _str(s.get("timestamp")),
-                "heading": _str(s.get("heading")),
-                "body": _str(s.get("body")),
-                "bullets": [_str(b) for b in (s.get("bullets") or [])],
-            }
-            for s in (sections or [])
-        ],
-        "questions": [
-            {
-                "question": _str(q.get("question")),
-                "answer_hint": _str(q.get("answer_hint")),
-                "timestamp": _str(q.get("timestamp")),
-            }
-            for q in (questions or [])
-        ],
-        "terms": [
-            {
-                "term": _str(t.get("term")),
-                "fa": _str(t.get("fa")),
-                "note": _str(t.get("note")),
-            }
-            for t in (terms or [])
-        ],
-        "paragraphs": [
-            {
-                "timestamp": _str(p.get("timestamp")),
-                "text": _str(p.get("text")),
-            }
-            for p in (paragraphs or [])
-        ],
+        "title": strip_timestamps(title) or "جزوه مطالعه",
+        "kind_label": _str(kind_label).strip(),
+        "meta_line": _str(meta_line).strip(),
+        "summary": strip_timestamps(summary),
+        "sections": clean_sections,
+        "cheat_sheet": _normalize_cheat_sheet(cheat_sheet),
+        "questions": clean_questions,
+        "terms": clean_terms,
+        "paragraphs": clean_paragraphs,
     }
+
+
+def build_study_guide_pdf_payload(
+    *,
+    key_points: dict[str, Any] | None = None,
+    cheat_sheet: dict[str, Any] | None = None,
+    exam_points: dict[str, Any] | None = None,
+    fallback_title: str | None = None,
+    fallback_plain_text: str = "",
+    meta_line: str = "",
+) -> dict[str, Any]:
+    """Combines structured LLM study artifacts into a unified Gemini-style study guide payload."""
+    kp = key_points if isinstance(key_points, dict) else {}
+    ex = exam_points if isinstance(exam_points, dict) else {}
+    cs = _normalize_cheat_sheet(cheat_sheet)
+
+    title = kp.get("title_fa") or ex.get("title_fa") or fallback_title or "جزوه مطالعه"
+    summary = kp.get("executive_summary_fa") or ""
+    sections = list(kp.get("sections") or [])
+    terms = list(kp.get("technical_terms") or [])
+    questions = list(ex.get("high_yield_questions") or [])
+
+    # Enrich cheat sheet formulas with exam_points formulas if not already duplicated.
+    ex_formulas = _clean_str_list(ex.get("formulas_or_definitions"))
+    if ex_formulas:
+        seen = {f.lower() for f in cs["formulas"]}
+        for item in ex_formulas:
+            if item.lower() not in seen:
+                cs["formulas"].append(item)
+                seen.add(item.lower())
+
+    # If no structured key_points exist, gracefully fall back to high_yield_topics or clean prose.
+    paragraphs: list[dict[str, str]] = []
+    if not sections and ex.get("high_yield_topics"):
+        sections.append({"heading": "مباحث پرتکرار امتحان", "bullets": ex["high_yield_topics"]})
+    if not summary and not sections and fallback_plain_text:
+        paragraphs = text_to_clean_paragraphs(fallback_plain_text)
+
+    kind_label = "جزوه جامع مطالعه" if (summary or sections) else "متن پاک‌سازی‌شده جلسه"
+    return build_pdf_payload(
+        title=title,
+        kind_label=kind_label,
+        meta_line=meta_line,
+        summary=summary,
+        sections=sections,
+        cheat_sheet=cs,
+        questions=questions,
+        terms=terms,
+        paragraphs=paragraphs,
+    )
 
 
 def artifact_to_pdf_payload(
     task_mode: str, data: dict[str, Any], meta_line: str = ""
 ) -> dict[str, Any]:
     if task_mode == "key_points":
-        return build_pdf_payload(
-            title=data.get("title_fa"),
-            kind_label="نکات کلیدی و خلاصه جلسه",
-            meta_line=meta_line,
-            summary=data.get("executive_summary_fa"),
-            sections=data.get("sections"),
-            terms=data.get("technical_terms"),
-        )
+        return build_study_guide_pdf_payload(key_points=data, meta_line=meta_line)
     if task_mode == "exam_points":
         secs: list[dict[str, Any]] = []
         if data.get("high_yield_topics"):
@@ -115,11 +257,9 @@ def artifact_to_pdf_payload(
         )
     if task_mode == "translation_fa":
         paras = [
-            {
-                "timestamp": format_hhmmss(float(p.get("start_sec", 0.0))),
-                "text": p.get("text_fa", ""),
-            }
+            {"text": p.get("text_fa", "")}
             for p in (data.get("paragraphs") or [])
+            if isinstance(p, dict)
         ]
         return build_pdf_payload(
             title=data.get("title_fa"),

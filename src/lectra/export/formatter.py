@@ -1,4 +1,4 @@
-"""Formatters for Telegram HTML (<=4096 UTF-16), RTL polish, .txt, .md, and .srt."""
+"""Formatters for Telegram HTML (<=4096 UTF-16), RTL polish, .txt, and .md."""
 
 from __future__ import annotations
 
@@ -13,14 +13,6 @@ TELEGRAM_MAX_UTF16 = 4096
 
 def utf16_len(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
-
-
-def _srt_timestamp(seconds: float) -> str:
-    ms_total = max(0, round(seconds * 1000))
-    h, rem = divmod(ms_total, 3600_000)
-    m, rem = divmod(rem, 60_000)
-    s, ms = divmod(rem, 1000)
-    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
 def _esc(val: Any) -> str:
@@ -115,7 +107,7 @@ def format_html_summary(
         if term_str:
             parts.append(f"\n{RLM}📚 <b>اصطلاحات مهم:</b> {term_str}\n")
 
-    footer = f"\n{RLM}⬇️ برای دریافت متن کامل، SRT، ترجمه، نکات امتحانی و جزوه SI از دکمه‌های زیر استفاده کنید."
+    footer = f"\n{RLM}⬇️ برای دریافت جزوه PDF، فایل Word، متن کامل، ترجمه، نکات امتحانی و جزوه SI از دکمه‌های زیر استفاده کنید."
 
     # Assemble safely under max_utf16
     body = ""
@@ -196,17 +188,6 @@ def export_txt(text: str) -> bytes:
 
 def export_md(title: str, text: str) -> bytes:
     return f"# {title}\n\n{text.strip()}\n".encode()
-
-
-def export_srt(segments: list[dict[str, Any]]) -> bytes:
-    blocks: list[str] = []
-    for idx, seg in enumerate(segments, start=1):
-        start = _srt_timestamp(float(seg.get("start_sec", 0.0)))
-        end = _srt_timestamp(float(seg.get("end_sec", 0.0)))
-        txt = str(seg.get("text", "")).strip()
-        if txt:
-            blocks.append(f"{idx}\n{start} --> {end}\n{txt}")
-    return ("\n\n".join(blocks) + "\n").encode("utf-8")
 
 
 def export_timestamped_txt(segments: list[dict[str, Any]]) -> bytes:

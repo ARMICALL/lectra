@@ -24,7 +24,7 @@ class Settings(BaseSettings):
     outbound_proxy_url: str = ""
     outbound_proxy_domains: str = (
         "api.telegram.org,"
-        "generativelanguage.googleapis.com,api.groq.com,openrouter.ai"
+        "generativelanguage.googleapis.com,api.groq.com,openrouter.ai,freemodel.in"
     )
     allow_vpn_fake_ip: bool = False
 
@@ -63,18 +63,23 @@ class Settings(BaseSettings):
     ytdlp_concurrent_fragments: int = Field(default=6, ge=1, le=16)
 
     # LLM Router
-    llm_provider_order: str = "gemini,groq,openrouter,ollama"
+    llm_provider_order: str = "gemini,freemodel,groq,openrouter,ollama"
     llm_timeout_sec: float = 90.0
     llm_max_concurrency: int = Field(default=3, ge=1, le=8)
     llm_chunk_target_tokens: int = 16000
     llm_fallback_chunk_target_tokens: int = 2000
     llm_chunk_overlap_tokens: int = 250
+    llm_rate_limit_cooldown_sec: float = 60.0
+    llm_groq_pacing_sec: float = 0.6
     gemini_api_key: str = ""
     gemini_model: str = "gemini-helium"
     groq_api_key: str = ""
     groq_model: str = "llama-3.3-70b-versatile"
     openrouter_api_key: str = ""
     openrouter_model: str = "google/gemini-2.0-flash-exp:free"
+    freemodel_in_api_key: str = ""
+    freemodel_base_url: str = "https://freemodel.in/v1"
+    freemodel_model: str = "deepseek-v4.1-flash-1017"
     ollama_base_url: str = ""
     ollama_model: str = "qwen2.5:7b"
 
